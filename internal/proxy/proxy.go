@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/simodc/s3cap/internal/config"
@@ -25,12 +26,25 @@ var copyBufPool = sync.Pool{
 	},
 }
 
+// Metrics tracks lock-free Prometheus counters for the proxy data-plane.
+type Metrics struct {
+	BytesStreamed            atomic.Int64
+	RequestsAllowed          atomic.Int64
+	RequestsDenied           atomic.Int64
+	RequestsObserveWouldDeny atomic.Int64
+	FailClosed               atomic.Int64
+	MetadataPassthrough      atomic.Int64
+	AuthDenied               atomic.Int64
+	MethodRejected           atomic.Int64
+}
+
 type Proxy struct {
 	cfg        *config.Config
 	identities map[string]config.IdentityConfig
 	ledger     *ledger.Ledger
 	upstream   *url.URL
 	client     *http.Client
+	metrics    Metrics
 }
 
 func New(cfg *config.Config, l *ledger.Ledger) (*Proxy, error) {
@@ -72,6 +86,74 @@ func New(cfg *config.Config, l *ledger.Ledger) (*Proxy, error) {
 func (p *Proxy) SetHTTPClient(c *http.Client) {
 	if c != nil {
 		p.client = c
+	}
+}
+
+// MetricsHandler returns an HTTP handler serving Prometheus /metrics and /healthz
+// on a dedicated listener so it never collides with S3 bucket paths.
+func (p *Proxy) MetricsHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		fmt.Fprintf(w, "# HELP s3cap_bytes_streamed_total Total object bytes streamed through s3cap.\n# TYPE s3cap_bytes_streamed_total counter\ns3cap_bytes_streamed_total %d\n", p.metrics.BytesStreamed.Load())
+		fmt.Fprintf(w, "# HELP s3cap_requests_allowed_total Object GET requests allowed within budget.\n# TYPE s3cap_requests_allowed_total counter\ns3cap_requests_allowed_total %d\n", p.metrics.RequestsAllowed.Load())
+		fmt.Fprintf(w, "# HELP s3cap_requests_denied_total Object GET requests blocked with 403 EgressBudgetExceeded.\n# TYPE s3cap_requests_denied_total counter\ns3cap_requests_denied_total %d\n", p.metrics.RequestsDenied.Load())
+		fmt.Fprintf(w, "# HELP s3cap_requests_observe_would_deny_total Object GET requests that would be denied in enforce mode.\n# TYPE s3cap_requests_observe_would_deny_total counter\ns3cap_requests_observe_would_deny_total %d\n", p.metrics.RequestsObserveWouldDeny.Load())
+		fmt.Fprintf(w, "# HELP s3cap_fail_closed_total Requests rejected fail-closed due to ledger or Content-Length errors.\n# TYPE s3cap_fail_closed_total counter\ns3cap_fail_closed_total %d\n", p.metrics.FailClosed.Load())
+		fmt.Fprintf(w, "# HELP s3cap_metadata_passthrough_total Metadata requests (HEAD, ListBuckets, ListObjects) passed through.\n# TYPE s3cap_metadata_passthrough_total counter\ns3cap_metadata_passthrough_total %d\n", p.metrics.MetadataPassthrough.Load())
+		fmt.Fprintf(w, "# HELP s3cap_auth_denied_total Requests rejected due to missing/invalid SigV4 or presigned query auth.\n# TYPE s3cap_auth_denied_total counter\ns3cap_auth_denied_total %d\n", p.metrics.AuthDenied.Load())
+		fmt.Fprintf(w, "# HELP s3cap_method_rejected_total Non-read-only HTTP requests rejected with 405.\n# TYPE s3cap_method_rejected_total counter\ns3cap_method_rejected_total %d\n", p.metrics.MethodRejected.Load())
+	})
+	return mux
+}
+
+// resolveUpstreamPath maps virtual-hosted-style requests (e.g. bucket.s3cap.local/key)
+// to path-style (/bucket/key) when the Host matches a configured VirtualHostDomains suffix.
+// Incoming SigV4 verification always runs against the original client Host and path first.
+func (p *Proxy) resolveUpstreamPath(host, reqPath string) string {
+	if len(p.cfg.VirtualHostDomains) == 0 {
+		return reqPath
+	}
+	hostname := host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		hostname = h
+	}
+	hostname = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
+	for _, base := range p.cfg.VirtualHostDomains {
+		if base == "" {
+			continue
+		}
+		suffix := "." + base
+		if strings.HasSuffix(hostname, suffix) {
+			bucket := strings.TrimSuffix(hostname, suffix)
+			if bucket != "" && !strings.Contains(bucket, "/") {
+				cleanPath := reqPath
+				if cleanPath == "" {
+					cleanPath = "/"
+				}
+				if !strings.HasPrefix(cleanPath, "/") {
+					cleanPath = "/" + cleanPath
+				}
+				return "/" + bucket + cleanPath
+			}
+		}
+	}
+	return reqPath
+}
+
+func upstreamHeadErrorCode(status int) string {
+	switch status {
+	case http.StatusForbidden:
+		return "AccessDenied"
+	case http.StatusNotFound:
+		return "NoSuchKey"
+	default:
+		return "UpstreamError"
 	}
 }
 
@@ -181,26 +263,37 @@ func copyResponseHeaders(dst, src http.Header) {
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		p.metrics.MethodRejected.Add(1)
 		writeS3Error(w, http.StatusMethodNotAllowed, "MethodNotAllowed", "s3cap is a read-only S3 egress proxy (GET/HEAD only).")
+		return
+	}
+
+	if r.URL.Query().Has("X-Amz-Signature") || r.URL.Query().Has("Signature") {
+		p.metrics.AuthDenied.Add(1)
+		writeS3Error(w, http.StatusForbidden, "AccessDenied", "Presigned query-string authentication is disabled; use AWS SigV4 Authorization header.")
 		return
 	}
 
 	authHdr := r.Header.Get("Authorization")
 	if authHdr == "" {
+		p.metrics.AuthDenied.Add(1)
 		writeS3Error(w, http.StatusForbidden, "AccessDenied", "Missing AWS SigV4 Authorization header.")
 		return
 	}
 	parsedAuth, err := sigv4.ParseAuthorization(authHdr)
 	if err != nil {
+		p.metrics.AuthDenied.Add(1)
 		writeS3Error(w, http.StatusForbidden, "AuthorizationHeaderMalformed", err.Error())
 		return
 	}
 	identity, ok := p.identities[parsedAuth.AccessKey]
 	if !ok {
+		p.metrics.AuthDenied.Add(1)
 		writeS3Error(w, http.StatusForbidden, "InvalidAccessKeyId", "Unknown access key.")
 		return
 	}
 	if err := sigv4.VerifyRequest(r, parsedAuth, identity.SecretKey, time.Now().UTC(), p.cfg.MaxClockSkewSeconds); err != nil {
+		p.metrics.AuthDenied.Add(1)
 		writeS3Error(w, http.StatusForbidden, "SignatureDoesNotMatch", err.Error())
 		return
 	}
@@ -208,10 +301,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	rangeHdr := r.Header.Get("Range")
 	nowUnix := time.Now().UTC().Unix()
+	upstreamPath := p.resolveUpstreamPath(r.Host, r.URL.Path)
 
 	// Metadata operations (HEAD, ListBuckets, ListObjectsV2) pass through without consuming byte budget.
-	if r.Method == http.MethodHead || !isObjectGet(r.URL.Path, r.URL.RawQuery) {
-		upReq, err := p.buildUpstreamRequest(ctx, r.Method, r.URL.Path, r.URL.RawQuery, rangeHdr)
+	if r.Method == http.MethodHead || !isObjectGet(upstreamPath, r.URL.RawQuery) {
+		upReq, err := p.buildUpstreamRequest(ctx, r.Method, upstreamPath, r.URL.RawQuery, rangeHdr)
 		if err != nil {
 			writeS3Error(w, http.StatusBadGateway, "UpstreamError", err.Error())
 			return
@@ -222,6 +316,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer upResp.Body.Close()
+		p.metrics.MetadataPassthrough.Add(1)
 		copyResponseHeaders(w.Header(), upResp.Header)
 		w.Header().Set("X-S3Cap-Decision", "pass-metadata")
 		w.WriteHeader(upResp.StatusCode)
@@ -234,7 +329,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Step 1: Probe object size via upstream HEAD before streaming a single byte.
-	headReq, err := p.buildUpstreamRequest(ctx, http.MethodHead, r.URL.Path, r.URL.RawQuery, "")
+	headReq, err := p.buildUpstreamRequest(ctx, http.MethodHead, upstreamPath, r.URL.RawQuery, "")
 	if err != nil {
 		writeS3Error(w, http.StatusBadGateway, "UpstreamError", err.Error())
 		return
@@ -248,11 +343,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = headResp.Body.Close()
 
 	if headResp.StatusCode < 200 || headResp.StatusCode >= 300 {
-		writeS3Error(w, headResp.StatusCode, "NoSuchKey", "Upstream HEAD failed for requested object.")
+		writeS3Error(w, headResp.StatusCode, upstreamHeadErrorCode(headResp.StatusCode), "Upstream HEAD failed for requested object.")
 		return
 	}
 	if headResp.ContentLength < 0 {
 		// Fail-closed if upstream does not report Content-Length.
+		p.metrics.FailClosed.Add(1)
 		writeS3Error(w, http.StatusBadGateway, "MissingContentLength", "Fail-closed: upstream HEAD did not return Content-Length.")
 		return
 	}
@@ -268,6 +364,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	res, err := p.ledger.Reserve(ctx, identity.Name, identity.WindowSeconds, identity.BudgetBytes, bytesNeeded, nowUnix)
 	if err != nil {
 		// Fail-closed on ANY SQLite error.
+		p.metrics.FailClosed.Add(1)
 		writeS3Error(w, http.StatusServiceUnavailable, "BudgetLedgerUnavailable", "Fail-closed: "+err.Error())
 		return
 	}
@@ -276,7 +373,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reservedBytes := res.ReservedBytes
 	if !res.Allowed {
 		if p.cfg.Mode == config.ModeEnforce {
-			_ = p.ledger.RecordAudit(ctx, nowUnix, identity.Name, r.Method, r.URL.Path, bytesNeeded, 0, "deny", string(p.cfg.Mode), "budget_exceeded")
+			p.metrics.RequestsDenied.Add(1)
+			_ = p.ledger.RecordAudit(ctx, nowUnix, identity.Name, r.Method, upstreamPath, bytesNeeded, 0, "deny", string(p.cfg.Mode), "budget_exceeded")
 			w.Header().Set("X-S3Cap-Decision", "deny")
 			w.Header().Set("X-S3Cap-Budget-Used", strconv.FormatInt(res.UsedAndReserved, 10))
 			w.Header().Set("X-S3Cap-Budget-Limit", strconv.FormatInt(res.BudgetBytes, 10))
@@ -288,12 +386,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			)
 			return
 		}
+		p.metrics.RequestsObserveWouldDeny.Add(1)
 		decisionHdr = "observe-would-deny"
 		reservedBytes = 0
+	} else {
+		p.metrics.RequestsAllowed.Add(1)
 	}
 
 	// Step 3: Stream upstream GET chunk-by-chunk (constant O(1) memory) hard-capped at bytesNeeded.
-	upReq, err := p.buildUpstreamRequest(ctx, http.MethodGet, r.URL.Path, r.URL.RawQuery, rangeHdr)
+	upReq, err := p.buildUpstreamRequest(ctx, http.MethodGet, upstreamPath, r.URL.RawQuery, rangeHdr)
 	if err != nil {
 		if reservedBytes > 0 {
 			_ = p.ledger.Finalize(context.Background(), identity.Name, res.WindowStart, reservedBytes, 0)
@@ -326,12 +427,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	bufPtr := copyBufPool.Get().(*[]byte)
 	streamed, _ := io.CopyBuffer(w, reader, *bufPtr)
 	copyBufPool.Put(bufPtr)
+	p.metrics.BytesStreamed.Add(streamed)
 
 	if reservedBytes > 0 {
 		// Always finalize with Background context so client disconnect still releases unused reservation!
 		_ = p.ledger.Finalize(context.Background(), identity.Name, res.WindowStart, reservedBytes, streamed)
-		_ = p.ledger.RecordAudit(context.Background(), nowUnix, identity.Name, r.Method, r.URL.Path, bytesNeeded, streamed, decisionHdr, string(p.cfg.Mode), "ok")
+		_ = p.ledger.RecordAudit(context.Background(), nowUnix, identity.Name, r.Method, upstreamPath, bytesNeeded, streamed, decisionHdr, string(p.cfg.Mode), "ok")
 	} else {
-		_ = p.ledger.RecordAudit(context.Background(), nowUnix, identity.Name, r.Method, r.URL.Path, bytesNeeded, streamed, decisionHdr, string(p.cfg.Mode), "budget_exceeded_observe_only")
+		_ = p.ledger.RecordAudit(context.Background(), nowUnix, identity.Name, r.Method, upstreamPath, bytesNeeded, streamed, decisionHdr, string(p.cfg.Mode), "budget_exceeded_observe_only")
 	}
 }

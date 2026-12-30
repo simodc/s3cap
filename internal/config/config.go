@@ -32,12 +32,15 @@ type IdentityConfig struct {
 }
 
 type Config struct {
-	Listen              string           `yaml:"listen"`
-	Mode                Mode             `yaml:"mode"`
-	SQLitePath          string           `yaml:"sqlite_path"`
-	MaxClockSkewSeconds int64            `yaml:"max_clock_skew_seconds,omitempty"`
-	Upstream            UpstreamConfig   `yaml:"upstream"`
-	Identities          []IdentityConfig `yaml:"identities"`
+	Listen                 string           `yaml:"listen"`
+	MetricsListen          string           `yaml:"metrics_listen,omitempty"`
+	Mode                   Mode             `yaml:"mode"`
+	SQLitePath             string           `yaml:"sqlite_path"`
+	MaxClockSkewSeconds    int64            `yaml:"max_clock_skew_seconds,omitempty"`
+	ShutdownTimeoutSeconds int              `yaml:"shutdown_timeout_seconds,omitempty"`
+	VirtualHostDomains     []string         `yaml:"virtual_host_domains,omitempty"`
+	Upstream               UpstreamConfig   `yaml:"upstream"`
+	Identities             []IdentityConfig `yaml:"identities"`
 }
 
 func Load(path string) (*Config, error) {
@@ -70,6 +73,12 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxClockSkewSeconds == 0 {
 		c.MaxClockSkewSeconds = 900
+	}
+	if c.ShutdownTimeoutSeconds <= 0 {
+		c.ShutdownTimeoutSeconds = 15
+	}
+	for i, d := range c.VirtualHostDomains {
+		c.VirtualHostDomains[i] = strings.ToLower(strings.Trim(strings.TrimSpace(d), "."))
 	}
 	if strings.TrimSpace(c.Upstream.Endpoint) == "" {
 		return fmt.Errorf("upstream.endpoint cannot be empty")

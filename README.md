@@ -56,11 +56,12 @@ Budget cap configured on s3cap: 10 MB / hour (atomic SQLite pre-reservation)
 ## Architecture & Guarantees
 
 1. **Drop-in AWS SigV4 Proxy (`s3cap serve`):**
-   - Point `aws s3`, `boto3`, or any AWS SDK to `--endpoint-url http://127.0.0.1:9000` (path-style).
-   - Verifies client SigV4 signature (constant-time compare + ±15 min anti-replay window) and re-signs upstream requests over TLS 1.2+ with the proxy's own S3 credentials.
+   - Point `aws s3`, `boto3`, `rclone`, or any AWS SDK to `--endpoint-url http://127.0.0.1:9000` (supports both **path-style** and **virtual-hosted style** via `virtual_host_domains`).
+   - Verifies client SigV4 header signature (constant-time compare + ±15 min anti-replay window), explicitly rejects query-string presigned URLs (`403`), and re-signs upstream requests over TLS 1.2+ with the proxy's own S3 credentials.
    - Read-only (`GET`/`HEAD` only; `PUT`/`DELETE` → `405 MethodNotAllowed`).
    - Metadata calls (`HEAD`, `ListBuckets`, `ListObjectsV2`) pass through without consuming byte budget.
    - `Range` requests reserve and charge only the requested byte slice.
+   - Dedicated `metrics_listen` serves Prometheus `/metrics` and `/healthz` without ever colliding with S3 bucket paths, and `SIGTERM`/`SIGINT` triggers graceful drain + clean SQLite WAL close.
 2. **Atomic Pre-Stream Reservation (`internal/ledger`):**
    - Pre-flight upstream `HEAD` determines `Content-Length` (fail-closed `502` if missing).
    - SQLite WAL `BEGIN IMMEDIATE` reserves `bytesNeeded` *before* any object byte is forwarded.
@@ -96,13 +97,15 @@ Budget cap configured on s3cap: 10 MB / hour (atomic SQLite pre-reservation)
 
 - **Go stdlib data-plane** (HTTP, TLS 1.2+, SHA-256, HMAC-SHA256) with only 2 direct dependencies (`gopkg.in/yaml.v3`, `modernc.org/sqlite` pure-Go SQLite).
 - **Throughput (`BenchmarkProxyThroughput1MB` on Ryzen 5 3450U):** ~328 MB/s (~3.2 ms/op for 1 MiB including HEAD pre-flight, SigV4 verify + re-sign, and SQLite WAL atomic reserve/finalize/audit; ~100 KB/op allocated).
-- **Real AWS SDK E2E (`tests/aws_sdk_compat.py`):** verified with `boto3` (`list_objects_v2`, `head_object`, `get_object`, `Range`, `403 EgressBudgetExceeded`, `405 MethodNotAllowed`).
+- **Real AWS SDK & S3 Server E2E:** verified with `boto3` (`tests/aws_sdk_compat.py`) and against a live S3-compatible server (`rclone serve s3` + `boto3` + `rclone` client + Prometheus `/metrics` + graceful `SIGTERM` in `tests/real_s3_rclone_e2e.py`).
+- **Container-ready:** multi-stage `scratch` [`Dockerfile`](Dockerfile) (`CGO_ENABLED=0`, non-root `65532:65532`).
 
 Run the full test suite locally:
 
 ```bash
 go test -v -race ./...
 python3 tests/aws_sdk_compat.py
+python3 tests/real_s3_rclone_e2e.py
 ```
 
 ---

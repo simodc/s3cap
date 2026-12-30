@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/simodc/s3cap/internal/config"
 	"github.com/simodc/s3cap/internal/demo"
@@ -82,8 +86,55 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("s3cap %s listening on http://%s (mode=%s, upstream=%s)\n", version, cfg.Listen, cfg.Mode, cfg.Upstream.Endpoint)
-	return http.ListenAndServe(cfg.Listen, p)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	srv := &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           p,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	var metricsSrv *http.Server
+	if cfg.MetricsListen != "" {
+		metricsSrv = &http.Server{
+			Addr:              cfg.MetricsListen,
+			Handler:           p.MetricsHandler(),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		go func() {
+			fmt.Printf("s3cap %s metrics/healthz listening on http://%s\n", version, cfg.MetricsListen)
+			if mErr := metricsSrv.ListenAndServe(); mErr != nil && !errors.Is(mErr, http.ErrServerClosed) {
+				fmt.Fprintf(os.Stderr, "s3cap metrics server error: %v\n", mErr)
+			}
+		}()
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		fmt.Printf("s3cap %s listening on http://%s (mode=%s, upstream=%s)\n", version, cfg.Listen, cfg.Mode, cfg.Upstream.Endpoint)
+		errCh <- srv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+		fmt.Printf("s3cap %s received shutdown signal, draining in-flight requests (timeout=%ds)...\n", version, cfg.ShutdownTimeoutSeconds)
+		shutCtx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.ShutdownTimeoutSeconds)*time.Second)
+		defer cancel()
+		if metricsSrv != nil {
+			_ = metricsSrv.Shutdown(shutCtx)
+		}
+		if err := srv.Shutdown(shutCtx); err != nil {
+			return fmt.Errorf("graceful shutdown: %w", err)
+		}
+		return nil
+	}
 }
 
 func cmdDemo(args []string) error {

@@ -1,5 +1,8 @@
 listen: "127.0.0.1:9000"
 
+# Dedicated listener for Prometheus /metrics and /healthz (never collides with S3 bucket paths).
+metrics_listen: "127.0.0.1:9090"
+
 # Start in "observe" to measure real egress volume without blocking traffic,
 # then switch to "enforce" once budgets are tuned.
 mode: enforce
@@ -9,6 +12,13 @@ sqlite_path: "./s3cap.db"
 
 # Anti-replay clock skew window for incoming AWS SigV4 requests (default: 900s / 15 min).
 max_clock_skew_seconds: 900
+
+# Graceful SIGTERM/SIGINT drain timeout in seconds (default: 15).
+shutdown_timeout_seconds: 15
+
+# Optional base domains for S3 virtual-hosted-style requests (e.g. mybucket.s3cap.local/key).
+virtual_host_domains:
+  - "s3cap.local"
 
 # Real S3 (or S3-compatible) upstream using the dedicated proxy IAM identity.
 # Pair this with examples/bucket-policy.json so clients cannot bypass s3cap.

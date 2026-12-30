@@ -412,21 +412,21 @@ func DemoFixture() ([]BucketInventory, []IdentitySpec) {
 	buckets := []BucketInventory{
 		{
 			Name:               "acme-model-weights-prod",
-			TotalBytes:         342 * tib / 100,
+			TotalBytes:         3*tib + 430*gib,
 			ObjectCount:        1840,
-			LargestObjectBytes: 185 * gib / 10,
+			LargestObjectBytes: 18*gib + 512*1024*1024,
 		},
 		{
 			Name:               "acme-eval-datasets-staging",
 			TotalBytes:         780 * gib,
 			ObjectCount:        42910,
-			LargestObjectBytes: 42 * gib / 10,
+			LargestObjectBytes: 4*gib + 200*1024*1024,
 		},
 		{
 			Name:                "acme-billing-exports",
 			TotalBytes:          145 * gib,
 			ObjectCount:         9120,
-			LargestObjectBytes:  11 * gib / 10,
+			LargestObjectBytes:  1*gib + 100*1024*1024,
 			Policy:              lockedPolicy,
 			DirectAccessBlocked: BucketPolicyBlocksDirectAccess(lockedPolicy, "acme-billing-exports"),
 		},

@@ -15,7 +15,8 @@ AWS IAM decides *whether* an identity can call `s3:GetObject`, not *how many byt
 | **Ledger failure / disk corruption** | **Fail-closed:** any SQLite error during `Reserve` returns `HTTP 503 BudgetLedgerUnavailable` with 0 bytes streamed. |
 | **Missing upstream `Content-Length`** | **Fail-closed:** returns `HTTP 502 MissingContentLength` with 0 bytes streamed. |
 | **Write/destructive operations through the proxy** | Read-only enforcement: anything other than `GET`/`HEAD` returns `HTTP 405 MethodNotAllowed`. |
-| **Unsigned or replayed client requests** | Incoming AWS SigV4 signatures are verified with constant-time comparison (`crypto/subtle.ConstantTimeCompare`) and a configurable clock-skew window (default ±15 min). |
+| **Unsigned, presigned, or replayed client requests** | Incoming AWS SigV4 header signatures are verified with constant-time comparison (`crypto/subtle.ConstantTimeCompare`) and a configurable clock-skew window (default ±15 min). Query-string presigned URLs (`?X-Amz-Signature=...`) are explicitly rejected with `HTTP 403 AccessDenied`. |
+| **Virtual-hosted vs path-style budget split** | Both `bucket.s3cap.local/key` (virtual-hosted) and `s3cap.local/bucket/key` (path-style) resolve to the same identity ledger window; SigV4 is always verified against the original client `Host` and path first. |
 | **Client abort accounting drift** | On mid-stream disconnect, `Finalize` runs with `context.Background()` to release unused reserved bytes and charge only actual bytes delivered. |
 
 ---
