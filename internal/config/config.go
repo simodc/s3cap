@@ -1,0 +1,111 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+type Mode string
+
+const (
+	ModeObserve Mode = "observe"
+	ModeEnforce Mode = "enforce"
+)
+
+type UpstreamConfig struct {
+	Endpoint     string `yaml:"endpoint"`
+	Region       string `yaml:"region"`
+	AccessKey    string `yaml:"access_key"`
+	SecretKey    string `yaml:"secret_key"`
+	SessionToken string `yaml:"session_token,omitempty"`
+}
+
+type IdentityConfig struct {
+	Name          string `yaml:"name"`
+	AccessKey     string `yaml:"access_key"`
+	SecretKey     string `yaml:"secret_key"`
+	BudgetBytes   int64  `yaml:"budget_bytes"`
+	WindowSeconds int64  `yaml:"window_seconds"`
+}
+
+type Config struct {
+	Listen              string           `yaml:"listen"`
+	Mode                Mode             `yaml:"mode"`
+	SQLitePath          string           `yaml:"sqlite_path"`
+	MaxClockSkewSeconds int64            `yaml:"max_clock_skew_seconds,omitempty"`
+	Upstream            UpstreamConfig   `yaml:"upstream"`
+	Identities          []IdentityConfig `yaml:"identities"`
+}
+
+func Load(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %s: %w", path, err)
+	}
+	var cfg Config
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		return nil, fmt.Errorf("parse YAML config: %w", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+func (c *Config) Validate() error {
+	if strings.TrimSpace(c.Listen) == "" {
+		c.Listen = "127.0.0.1:9000"
+	}
+	if c.Mode == "" {
+		c.Mode = ModeEnforce
+	}
+	if c.Mode != ModeObserve && c.Mode != ModeEnforce {
+		return fmt.Errorf("invalid mode %q (must be 'observe' or 'enforce')", c.Mode)
+	}
+	if strings.TrimSpace(c.SQLitePath) == "" {
+		c.SQLitePath = "./s3cap.db"
+	}
+	if c.MaxClockSkewSeconds == 0 {
+		c.MaxClockSkewSeconds = 900
+	}
+	if strings.TrimSpace(c.Upstream.Endpoint) == "" {
+		return fmt.Errorf("upstream.endpoint cannot be empty")
+	}
+	if strings.TrimSpace(c.Upstream.Region) == "" {
+		c.Upstream.Region = "us-east-1"
+	}
+	if len(c.Identities) == 0 {
+		return fmt.Errorf("at least one identity must be configured")
+	}
+	seen := make(map[string]string, len(c.Identities))
+	for _, id := range c.Identities {
+		if strings.TrimSpace(id.Name) == "" {
+			return fmt.Errorf("identity name cannot be empty")
+		}
+		if strings.TrimSpace(id.AccessKey) == "" || strings.TrimSpace(id.SecretKey) == "" {
+			return fmt.Errorf("identity %q must have access_key and secret_key", id.Name)
+		}
+		if id.WindowSeconds <= 0 {
+			return fmt.Errorf("identity %q has invalid window_seconds=%d", id.Name, id.WindowSeconds)
+		}
+		if id.BudgetBytes < 0 {
+			return fmt.Errorf("identity %q has negative budget_bytes", id.Name)
+		}
+		if prev, dup := seen[id.AccessKey]; dup {
+			return fmt.Errorf("duplicate access_key %q (identities %q and %q)", id.AccessKey, prev, id.Name)
+		}
+		seen[id.AccessKey] = id.Name
+	}
+	return nil
+}
+
+func (c *Config) IdentityMap() map[string]IdentityConfig {
+	out := make(map[string]IdentityConfig, len(c.Identities))
+	for _, id := range c.Identities {
+		out[id.AccessKey] = id
+	}
+	return out
+}

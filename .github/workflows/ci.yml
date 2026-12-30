@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Vet and build
+        run: |
+          go vet ./...
+          go build -o ./s3cap ./cmd/s3cap
+
+      - name: Unit & concurrency tests (race detector)
+        run: go test -v -race ./...
+
+      - name: Offline demos
+        run: |
+          ./s3cap demo
+          ./s3cap scan --demo
+
+      - name: Real boto3 SigV4 E2E test
+        run: |
+          python3 -m pip install --quiet boto3
+          python3 tests/aws_sdk_compat.py

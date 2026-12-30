@@ -1,0 +1,17 @@
+# Binaries
+/s3cap
+/bin/
+*.exe
+
+# SQLite runtime files
+*.db
+*.db-wal
+*.db-shm
+
+# Local secrets / configs
+/s3cap.yaml
+.env
+
+# OS / editor
+.DS_Store
+*.swp

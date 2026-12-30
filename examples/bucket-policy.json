@@ -1,0 +1,20 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyDirectReadsOutsideS3CapProxy",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::YOUR-SENSITIVE-BUCKET/*",
+      "Condition": {
+        "StringNotEquals": {
+          "aws:PrincipalArn": [
+            "arn:aws:iam::123456789012:role/s3cap-egress-proxy",
+            "arn:aws:iam::123456789012:role/break-glass-admin"
+          ]
+        }
+      }
+    }
+  ]
+}
