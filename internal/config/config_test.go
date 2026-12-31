@@ -53,3 +53,64 @@ identities:
 		t.Fatalf("unexpected identity creds: %+v", cfg.Identities[0])
 	}
 }
+
+func TestValidateRejectsAllowedPrefixesWithoutSlashOrWithDotSegments(t *testing.T) {
+	baseCfg := func(prefixes []string) *config.Config {
+		return &config.Config{
+			Listen:     "127.0.0.1:9000",
+			Mode:       config.ModeEnforce,
+			SQLitePath: "./s3cap.db",
+			Upstream: config.UpstreamConfig{
+				Endpoint:  "https://s3.us-east-1.amazonaws.com",
+				Region:    "us-east-1",
+				AccessKey: "UP_AK",
+				SecretKey: "UP_SK",
+			},
+			Identities: []config.IdentityConfig{{
+				Name:            "svc",
+				AccessKey:       "AK",
+				SecretKey:       "SK",
+				BudgetBytes:     1024,
+				WindowSeconds:   60,
+				AllowedPrefixes: prefixes,
+			}},
+		}
+	}
+
+	// Must reject bare bucket names without "/" (prevents sibling-bucket matching like "prod" -> "prod-secrets/...").
+	for _, bad := range [][]string{
+		{"prod"},
+		{"/prod"},
+		{"/"},
+		{"prod/../other/"},
+		{"prod/./team/"},
+	} {
+		if err := baseCfg(bad).Validate(); err == nil {
+			t.Fatalf("expected Validate to reject allowed_prefixes=%v", bad)
+		}
+	}
+
+	// Must accept "*" and explicit slash-delimited prefixes.
+	for _, good := range [][]string{
+		{"*"},
+		{"prod/"},
+		{"/prod/"},
+		{"prod/team-a/"},
+	} {
+		if err := baseCfg(good).Validate(); err != nil {
+			t.Fatalf("expected Validate to accept allowed_prefixes=%v, got %v", good, err)
+		}
+	}
+
+	// Defense-in-depth: AllowsObjectPath must reject dot-segments even if called directly.
+	id := config.IdentityConfig{AllowedPrefixes: []string{"shared/team-a/"}}
+	if id.AllowsObjectPath("/shared/team-a/../team-b/secret") {
+		t.Fatalf("AllowsObjectPath must reject '..' segment")
+	}
+	if id.AllowsObjectPath("/shared/team-a/./secret") {
+		t.Fatalf("AllowsObjectPath must reject '.' segment")
+	}
+	if !id.AllowsObjectPath("/shared/team-a/ok.bin") {
+		t.Fatalf("AllowsObjectPath should allow normal key under prefix")
+	}
+}

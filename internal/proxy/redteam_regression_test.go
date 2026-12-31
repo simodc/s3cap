@@ -504,3 +504,138 @@ func TestCritical4PrefixAuthzSubresourcesRedirectsAndObserveAccounting(t *testin
 		t.Fatalf("observe mode must record full observed usage (12288), got %+v", rows)
 	}
 }
+
+// Regression test for Carbon audit findings:
+// 1. Path traversal dot-segments ('.' and '..') rejected fail-closed before authz/forwarding.
+// 2. Query smuggling (';', malformed percent-escapes) and case-mismatch (?Prefix=) rejected fail-closed.
+func TestCarbonAuditPathTraversalAndQuerySmuggling(t *testing.T) {
+	var upstreamHits atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		if r.URL.Path == "/shared" && r.URL.Query().Get("list-type") == "2" {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<ListBucketResult><Name>shared</Name></ListBucketResult>`))
+			return
+		}
+		w.Header().Set("Content-Length", "4")
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte("data"))
+		}
+	}))
+	defer upstream.Close()
+
+	l, err := ledger.Open(filepath.Join(t.TempDir(), "carbon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	cfg := &config.Config{
+		Listen:             "127.0.0.1:0",
+		Mode:               config.ModeEnforce,
+		SQLitePath:         ":memory:",
+		VirtualHostDomains: []string{"s3cap.local"},
+		Upstream: config.UpstreamConfig{
+			Endpoint:          upstream.URL,
+			Region:            "us-east-1",
+			AccessKey:         "UP_AK",
+			SecretKey:         "UP_SK",
+			AllowInsecureHTTP: true,
+		},
+		Identities: []config.IdentityConfig{{
+			Name:            "team-a-sub",
+			AccessKey:       "AK_SUB",
+			SecretKey:       "SK_SUB",
+			BudgetBytes:     1024 * 1024,
+			WindowSeconds:   3600,
+			AllowedPrefixes: []string{"shared/team-a/"},
+		}},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	p, err := New(cfg, l)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+
+	// 1. Path traversal dot-segments MUST be rejected (400) before contacting upstream.
+	for _, rawPath := range []string{
+		"/shared/team-a/../team-b/secret",
+		"/shared/team-a/./ok.bin",
+		"/shared/team-a/..",
+		"/shared/team-a/%2e%2e/team-b/secret",
+	} {
+		req, err := http.NewRequest(http.MethodGet, srv.URL+rawPath, nil)
+		if err != nil {
+			t.Fatalf("NewRequest %s: %v", rawPath, err)
+		}
+		sigv4.SignRequest(req, "AK_SUB", "SK_SUB", "", "us-east-1", "s3", time.Now().UTC())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Do %s: %v", rawPath, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("dot-segment path %s: got %d, want 400", rawPath, resp.StatusCode)
+		}
+	}
+
+	// Virtual-hosted-style dot-segment traversal MUST also be rejected (400).
+	vhostTrav, _ := http.NewRequest(http.MethodGet, srv.URL+"/team-a/../team-b/secret", nil)
+	vhostTrav.Host = "shared.s3cap.local:9000"
+	sigv4.SignRequest(vhostTrav, "AK_SUB", "SK_SUB", "", "us-east-1", "s3", time.Now().UTC())
+	vhostResp, err := http.DefaultClient.Do(vhostTrav)
+	if err != nil {
+		t.Fatalf("vhost traversal: %v", err)
+	}
+	_ = vhostResp.Body.Close()
+	if vhostResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("vhost dot-segment traversal: got %d, want 400", vhostResp.StatusCode)
+	}
+
+	// 2. Case-mismatch & query smuggling on ListObjectsV2 MUST be rejected fail-closed.
+	for _, tc := range []struct {
+		rawQuery string
+		want     int
+	}{
+		{"list-type=2&Prefix=team-b/", http.StatusForbidden},
+		{"list-type=2&prefix=team-a/&Prefix=team-b/", http.StatusForbidden},
+		{"List-Type=2&prefix=team-a/", http.StatusForbidden},
+		{"list-type=2&prefix=team-a/;prefix=team-b/", http.StatusBadRequest},
+		{"list-type=2&prefix=team-a/%ZZ", http.StatusBadRequest},
+	} {
+		req, err := http.NewRequest(http.MethodGet, srv.URL+"/shared", nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.URL.RawQuery = tc.rawQuery
+		sigv4.SignRequest(req, "AK_SUB", "SK_SUB", "", "us-east-1", "s3", time.Now().UTC())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Do query %q: %v", tc.rawQuery, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Fatalf("query %q: got %d, want %d", tc.rawQuery, resp.StatusCode, tc.want)
+		}
+	}
+
+	if hits := upstreamHits.Load(); hits != 0 {
+		t.Fatalf("upstream must NEVER be contacted for rejected traversal/smuggling requests, got %d hits", hits)
+	}
+
+	// Sanity check: valid ListObjectsV2 still succeeds (200).
+	okReq := signClientReq(http.MethodGet, srv.URL+"/shared?list-type=2&prefix=team-a/", "AK_SUB", "SK_SUB", "")
+	okResp, err := http.DefaultClient.Do(okReq)
+	if err != nil {
+		t.Fatalf("valid list: %v", err)
+	}
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("valid list: got %d, want 200", okResp.StatusCode)
+	}
+}

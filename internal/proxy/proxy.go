@@ -204,11 +204,30 @@ func splitBucketKey(upstreamPath string) (bucket, key string, isObj bool) {
 	return b, k, true
 }
 
-// isAllowedBucketMetadataQuery restricts bucket-root GET queries to safe listing parameters,
-// blocking bucket-level subresources such as ?policy, ?acl, ?cors, ?lifecycle, ?uploads, ?versions.
+// hasDotSegment returns true if any slash-delimited path segment is "." or "..".
+func hasDotSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// canonicalizeQuery returns an RFC 3986 percent-encoded query string from already-validated url.Values.
+func canonicalizeQuery(q url.Values) string {
+	if len(q) == 0 {
+		return ""
+	}
+	return strings.ReplaceAll(q.Encode(), "+", "%20")
+}
+
+// isAllowedBucketMetadataQuery restricts bucket-root GET queries to safe listing parameters
+// using exact case-sensitive matching, blocking bucket-level subresources such as
+// ?policy, ?acl, ?cors, ?lifecycle, ?uploads, ?versions and case-mismatch smuggling (e.g. ?Prefix=).
 func isAllowedBucketMetadataQuery(q url.Values) bool {
 	for k := range q {
-		switch strings.ToLower(k) {
+		switch k {
 		case "list-type", "prefix", "delimiter", "continuation-token", "max-keys", "start-after", "encoding-type", "fetch-owner", "marker":
 			continue
 		default:
@@ -340,7 +359,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if r.URL.Query().Has("X-Amz-Signature") || r.URL.Query().Has("Signature") {
+	parsedQuery, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || strings.Contains(r.URL.RawQuery, ";") {
+		p.metrics.AuthDenied.Add(1)
+		writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "Malformed query string.")
+		return
+	}
+	canonicalQuery := canonicalizeQuery(parsedQuery)
+
+	if parsedQuery.Has("X-Amz-Signature") || parsedQuery.Has("Signature") {
 		p.metrics.AuthDenied.Add(1)
 		writeS3Error(w, http.StatusForbidden, "AccessDenied", "Presigned query-string authentication is disabled; use AWS SigV4 Authorization header.")
 		return
@@ -379,6 +406,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rangeHdr := r.Header.Get("Range")
 	nowUnix := time.Now().UTC().Unix()
 	upstreamPath := p.resolveUpstreamPath(r.Host, r.URL.Path)
+	if hasDotSegment(r.URL.Path) || hasDotSegment(upstreamPath) {
+		p.metrics.AuthDenied.Add(1)
+		writeS3Error(w, http.StatusBadRequest, "InvalidURI", "Path traversal dot-segments ('.' or '..') are not allowed.")
+		return
+	}
 	bucket, _, isObj := splitBucketKey(upstreamPath)
 
 	// Per-identity deny-by-default authorization (enforced on BOTH objects and metadata).
@@ -396,18 +428,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		q := r.URL.Query()
-		if r.Method == http.MethodGet && !isAllowedBucketMetadataQuery(q) {
+		if r.Method == http.MethodGet && !isAllowedBucketMetadataQuery(parsedQuery) {
 			p.metrics.AuthDenied.Add(1)
 			writeS3Error(w, http.StatusForbidden, "AccessDenied", "Bucket subresource queries are blocked by s3cap.")
 			return
 		}
-		if len(q["prefix"]) > 1 {
+		if len(parsedQuery["prefix"]) > 1 {
 			p.metrics.AuthDenied.Add(1)
 			writeS3Error(w, http.StatusForbidden, "AccessDenied", "Multiple prefix query parameters are not allowed.")
 			return
 		}
-		if !identity.AllowsBucketListPrefix(bucket, q.Get("prefix")) {
+		if !identity.AllowsBucketListPrefix(bucket, parsedQuery.Get("prefix")) {
 			p.metrics.AuthDenied.Add(1)
 			writeS3Error(w, http.StatusForbidden, "AccessDenied", "Identity is not authorized to list this bucket or prefix.")
 			return
@@ -416,7 +447,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Metadata operations (HEAD, authorized ListBuckets, authorized ListObjectsV2) pass through without consuming byte budget.
 	if r.Method == http.MethodHead || !isObj {
-		upReq, err := p.buildUpstreamRequest(ctx, r.Method, upstreamPath, r.URL.RawQuery, rangeHdr, r.Header)
+		upReq, err := p.buildUpstreamRequest(ctx, r.Method, upstreamPath, canonicalQuery, rangeHdr, r.Header)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "s3cap upstream metadata build error: %v\n", err)
 			writeS3Error(w, http.StatusBadGateway, "UpstreamError", "Upstream request failed.")
@@ -442,7 +473,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Step 1: Probe object size via upstream HEAD before streaming a single byte.
-	headReq, err := p.buildUpstreamRequest(ctx, http.MethodHead, upstreamPath, r.URL.RawQuery, "", nil)
+	headReq, err := p.buildUpstreamRequest(ctx, http.MethodHead, upstreamPath, canonicalQuery, "", nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "s3cap upstream HEAD build error: %v\n", err)
 		writeS3Error(w, http.StatusBadGateway, "UpstreamError", "Upstream request failed.")
@@ -523,7 +554,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Step 3: Stream upstream GET chunk-by-chunk (constant O(1) memory per stream) hard-capped at reservedBytes.
-	upReq, err := p.buildUpstreamRequest(ctx, http.MethodGet, upstreamPath, r.URL.RawQuery, forwardRangeHdr, r.Header)
+	upReq, err := p.buildUpstreamRequest(ctx, http.MethodGet, upstreamPath, canonicalQuery, forwardRangeHdr, r.Header)
 	if err != nil {
 		if res.Allowed {
 			_ = p.ledger.Finalize(context.Background(), identity.Name, res.WindowStart, reservedBytes, 0)

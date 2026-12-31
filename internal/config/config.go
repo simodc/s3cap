@@ -59,9 +59,19 @@ type IdentityConfig struct {
 	AllowedPrefixes []string `yaml:"allowed_prefixes"`
 }
 
+// hasDotSegment returns true if any slash-delimited segment of p is "." or "..".
+func hasDotSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 // AllowsObjectPath enforces deny-by-default prefix authorization on an object path ("/bucket/key").
 func (id IdentityConfig) AllowsObjectPath(upstreamPath string) bool {
-	if len(id.AllowedPrefixes) == 0 {
+	if len(id.AllowedPrefixes) == 0 || hasDotSegment(upstreamPath) {
 		return false
 	}
 	trimmed := strings.TrimPrefix(upstreamPath, "/")
@@ -228,6 +238,12 @@ func (c *Config) Validate() error {
 			norm := strings.TrimPrefix(strings.TrimSpace(p), "/")
 			if norm == "" {
 				return fmt.Errorf("identity %q has empty allowed_prefixes entry", id.Name)
+			}
+			if norm != "*" && !strings.Contains(norm, "/") {
+				return fmt.Errorf("identity %q has invalid allowed_prefixes entry %q: must be '*' or include a '/' (e.g. 'bucket/' or 'bucket/prefix/')", id.Name, p)
+			}
+			if hasDotSegment(norm) {
+				return fmt.Errorf("identity %q has invalid allowed_prefixes entry %q: dot-segments ('.' or '..') are not allowed", id.Name, p)
 			}
 			id.AllowedPrefixes[j] = norm
 		}
