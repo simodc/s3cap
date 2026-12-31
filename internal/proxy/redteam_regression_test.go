@@ -320,6 +320,8 @@ func TestRound2HardeningPrefixListPlusEncodingSigV4AndPerms(t *testing.T) {
 	}{
 		{srv.URL + "/shared?list-type=2&prefix=team-a/", http.StatusOK},
 		{srv.URL + "/shared?list-type=2&prefix=team-a/sub/", http.StatusOK},
+		{srv.URL + "/shared?list-type=2&prefix=/team-a/", http.StatusForbidden},
+		{srv.URL + "/shared?list-type=2&prefix=team-a/&prefix=team-b/", http.StatusForbidden},
 		{srv.URL + "/shared?list-type=2&prefix=team-b/", http.StatusForbidden},
 		{srv.URL + "/shared?list-type=2", http.StatusForbidden},
 	} {

@@ -402,6 +402,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeS3Error(w, http.StatusForbidden, "AccessDenied", "Bucket subresource queries are blocked by s3cap.")
 			return
 		}
+		if len(q["prefix"]) > 1 {
+			p.metrics.AuthDenied.Add(1)
+			writeS3Error(w, http.StatusForbidden, "AccessDenied", "Multiple prefix query parameters are not allowed.")
+			return
+		}
 		if !identity.AllowsBucketListPrefix(bucket, q.Get("prefix")) {
 			p.metrics.AuthDenied.Add(1)
 			writeS3Error(w, http.StatusForbidden, "AccessDenied", "Identity is not authorized to list this bucket or prefix.")

@@ -91,7 +91,7 @@ func (id IdentityConfig) AllowsBucketListPrefix(bucket, queryPrefix string) bool
 		return false
 	}
 	bucketPrefix := bucket + "/"
-	reqFull := bucketPrefix + strings.TrimPrefix(queryPrefix, "/")
+	reqFull := bucketPrefix + queryPrefix
 	for _, p := range id.AllowedPrefixes {
 		if p == "*" || p == bucketPrefix {
 			return true
