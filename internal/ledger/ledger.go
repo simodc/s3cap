@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"sync"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -32,7 +33,18 @@ type Ledger struct {
 }
 
 func Open(path string) (*Ledger, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)", path)
+	if path != "" && path != ":memory:" {
+		// Pre-create DB file with 0600 before SQLite opens it so -wal/-shm inherit restrictive permissions.
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("create sqlite ledger %s (0600): %w", path, err)
+		}
+		_ = f.Close()
+		if err := os.Chmod(path, 0o600); err != nil {
+			return nil, fmt.Errorf("chmod sqlite ledger %s (0600): %w", path, err)
+		}
+	}
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)", path)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite ledger %s: %w", path, err)
@@ -65,7 +77,9 @@ func Open(path string) (*Ledger, error) {
 		return nil, fmt.Errorf("init sqlite schema: %w", err)
 	}
 	if path != "" && path != ":memory:" {
-		_ = os.Chmod(path, 0o600)
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			_ = os.Chmod(path+suffix, 0o600)
+		}
 	}
 	return &Ledger{db: db}, nil
 }
@@ -91,23 +105,30 @@ func (l *Ledger) Reserve(ctx context.Context, identity string, windowSec, budget
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	conn, err := l.db.Conn(ctx)
+	// Decouple SQLite transaction from client cancellation so client aborts can never
+	// leave the single writer connection in a half-rolled-back SQLITE_BUSY state.
+	txCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	conn, err := l.db.Conn(txCtx)
 	if err != nil {
 		return ReserveResult{}, fmt.Errorf("sqlite conn: %w", err)
 	}
 	defer conn.Close()
 
-	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	if _, err := conn.ExecContext(txCtx, "BEGIN IMMEDIATE"); err != nil {
 		return ReserveResult{}, fmt.Errorf("sqlite BEGIN IMMEDIATE: %w", err)
 	}
 	rollback := true
 	defer func() {
 		if rollback {
-			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+			rbCtx, rbCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer rbCancel()
+			_, _ = conn.ExecContext(rbCtx, "ROLLBACK")
 		}
 	}()
 
-	if _, err := conn.ExecContext(ctx,
+	if _, err := conn.ExecContext(txCtx,
 		`INSERT OR IGNORE INTO budget_windows (identity, window_start, used_bytes, reserved_bytes)
 		 VALUES (?, ?, 0, 0)`,
 		identity, winStart,
@@ -116,7 +137,7 @@ func (l *Ledger) Reserve(ctx context.Context, identity string, windowSec, budget
 	}
 
 	var used, reserved int64
-	if err := conn.QueryRowContext(ctx,
+	if err := conn.QueryRowContext(txCtx,
 		`SELECT used_bytes, reserved_bytes FROM budget_windows WHERE identity = ? AND window_start = ?`,
 		identity, winStart,
 	).Scan(&used, &reserved); err != nil {
@@ -144,7 +165,7 @@ func (l *Ledger) Reserve(ctx context.Context, identity string, windowSec, budget
 		}, nil
 	}
 
-	if _, err := conn.ExecContext(ctx,
+	if _, err := conn.ExecContext(txCtx,
 		`UPDATE budget_windows SET reserved_bytes = reserved_bytes + ?
 		 WHERE identity = ? AND window_start = ?`,
 		bytesNeeded, identity, winStart,
@@ -152,7 +173,7 @@ func (l *Ledger) Reserve(ctx context.Context, identity string, windowSec, budget
 		return ReserveResult{}, fmt.Errorf("sqlite update reserve: %w", err)
 	}
 
-	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+	if _, err := conn.ExecContext(txCtx, "COMMIT"); err != nil {
 		return ReserveResult{}, fmt.Errorf("sqlite commit reserve: %w", err)
 	}
 	rollback = false
@@ -172,23 +193,28 @@ func (l *Ledger) Finalize(ctx context.Context, identity string, windowStart, res
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	conn, err := l.db.Conn(ctx)
+	txCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	conn, err := l.db.Conn(txCtx)
 	if err != nil {
 		return fmt.Errorf("sqlite conn finalize: %w", err)
 	}
 	defer conn.Close()
 
-	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	if _, err := conn.ExecContext(txCtx, "BEGIN IMMEDIATE"); err != nil {
 		return fmt.Errorf("sqlite BEGIN IMMEDIATE finalize: %w", err)
 	}
 	rollback := true
 	defer func() {
 		if rollback {
-			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+			rbCtx, rbCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer rbCancel()
+			_, _ = conn.ExecContext(rbCtx, "ROLLBACK")
 		}
 	}()
 
-	if _, err := conn.ExecContext(ctx,
+	if _, err := conn.ExecContext(txCtx,
 		`UPDATE budget_windows
 		 SET reserved_bytes = MAX(0, reserved_bytes - ?),
 		     used_bytes = used_bytes + ?
@@ -198,8 +224,59 @@ func (l *Ledger) Finalize(ctx context.Context, identity string, windowStart, res
 		return fmt.Errorf("sqlite finalize update: %w", err)
 	}
 
-	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+	if _, err := conn.ExecContext(txCtx, "COMMIT"); err != nil {
 		return fmt.Errorf("sqlite commit finalize: %w", err)
+	}
+	rollback = false
+	return nil
+}
+
+// RecordObservedUsage records streamed bytes in observe mode even when above budget,
+// so operators can tune real per-identity budgets from `s3cap status`.
+func (l *Ledger) RecordObservedUsage(ctx context.Context, identity string, windowStart, actualStreamed int64) error {
+	if actualStreamed <= 0 {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	txCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	conn, err := l.db.Conn(txCtx)
+	if err != nil {
+		return fmt.Errorf("sqlite conn observe usage: %w", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(txCtx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("sqlite BEGIN IMMEDIATE observe usage: %w", err)
+	}
+	rollback := true
+	defer func() {
+		if rollback {
+			rbCtx, rbCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer rbCancel()
+			_, _ = conn.ExecContext(rbCtx, "ROLLBACK")
+		}
+	}()
+
+	if _, err := conn.ExecContext(txCtx,
+		`INSERT OR IGNORE INTO budget_windows (identity, window_start, used_bytes, reserved_bytes)
+		 VALUES (?, ?, 0, 0)`,
+		identity, windowStart,
+	); err != nil {
+		return fmt.Errorf("sqlite insert observe window: %w", err)
+	}
+	if _, err := conn.ExecContext(txCtx,
+		`UPDATE budget_windows SET used_bytes = used_bytes + ?
+		 WHERE identity = ? AND window_start = ?`,
+		actualStreamed, identity, windowStart,
+	); err != nil {
+		return fmt.Errorf("sqlite update observe usage: %w", err)
+	}
+	if _, err := conn.ExecContext(txCtx, "COMMIT"); err != nil {
+		return fmt.Errorf("sqlite commit observe usage: %w", err)
 	}
 	rollback = false
 	return nil
@@ -208,7 +285,9 @@ func (l *Ledger) Finalize(ctx context.Context, identity string, windowStart, res
 func (l *Ledger) RecordAudit(ctx context.Context, ts int64, identity, method, path string, reqBytes, streamedBytes int64, decision, mode, reason string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	_, err := l.db.ExecContext(ctx,
+	txCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, err := l.db.ExecContext(txCtx,
 		`INSERT INTO audit_events (ts, identity, method, path, requested_bytes, streamed_bytes, decision, mode, reason)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		ts, identity, method, path, reqBytes, streamedBytes, decision, mode, reason,

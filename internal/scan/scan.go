@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -97,25 +96,55 @@ func asSlice(v any) []any {
 	return []any{v}
 }
 
+// wildcardMatch implements case-insensitive glob matching where '*' matches any sequence including '/'.
 func wildcardMatch(pattern, target string) bool {
-	ok, err := path.Match(strings.ToLower(pattern), strings.ToLower(target))
-	if err != nil {
-		return pattern == "*" || strings.EqualFold(pattern, target)
+	p := strings.ToLower(pattern)
+	t := strings.ToLower(target)
+	pi, ti := 0, 0
+	starIdx, matchIdx := -1, 0
+	for ti < len(t) {
+		if pi < len(p) && (p[pi] == '?' || p[pi] == t[ti]) {
+			pi++
+			ti++
+		} else if pi < len(p) && p[pi] == '*' {
+			starIdx = pi
+			matchIdx = ti
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			ti = matchIdx
+		} else {
+			return false
+		}
 	}
-	return ok
+	for pi < len(p) && p[pi] == '*' {
+		pi++
+	}
+	return pi == len(p)
 }
 
-func actionMatchesGetObject(actions []any) bool {
+func actionMatches(actions []any, want string) bool {
 	for _, a := range actions {
 		s, ok := a.(string)
 		if !ok {
 			continue
 		}
-		if s == "*" || strings.EqualFold(s, "s3:*") || strings.EqualFold(s, "s3:GetObject") || wildcardMatch(s, "s3:getobject") {
+		if s == "*" || strings.EqualFold(s, "s3:*") || strings.EqualFold(s, want) || wildcardMatch(s, want) {
 			return true
 		}
 	}
 	return false
+}
+
+func actionMatchesGetObject(actions []any) bool {
+	return actionMatches(actions, "s3:getobject")
+}
+
+// actionMatchesAllObjectReads requires BOTH s3:GetObject and s3:GetObjectVersion to be covered
+// so versioned buckets cannot be bypassed via ?versionId=.
+func actionMatchesAllObjectReads(actions []any) bool {
+	return actionMatches(actions, "s3:getobject") && actionMatches(actions, "s3:getobjectversion")
 }
 
 func resourceMatchesBucket(resources []any, bucket string) bool {
@@ -168,7 +197,7 @@ func BucketPolicyBlocksDirectAccess(policy map[string]any, bucket string) bool {
 		if !strings.EqualFold(effect, "Deny") {
 			continue
 		}
-		if !actionMatchesGetObject(asSlice(stmt["Action"])) || !resourceMatchesBucket(asSlice(stmt["Resource"]), bucket) {
+		if !actionMatchesAllObjectReads(asSlice(stmt["Action"])) || !resourceMatchesBucket(asSlice(stmt["Resource"]), bucket) {
 			continue
 		}
 		if stmt["NotPrincipal"] != nil {
@@ -398,7 +427,7 @@ func DemoFixture() ([]BucketInventory, []IdentitySpec) {
 				"Sid":       "DenyDirectReadsOutsideS3CapProxy",
 				"Effect":    "Deny",
 				"Principal": "*",
-				"Action":    "s3:GetObject",
+				"Action":    []any{"s3:GetObject", "s3:GetObjectVersion"},
 				"Resource":  "arn:aws:s3:::acme-billing-exports/*",
 				"Condition": map[string]any{
 					"StringNotEquals": map[string]any{

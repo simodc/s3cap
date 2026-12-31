@@ -1,8 +1,8 @@
 # `s3cap` Threat Model
 
-`s3cap` is a narrow, high-assurance control for one specific failure mode: **bulk S3 read exfiltration using valid, already-authenticated credentials** (stolen session tokens, compromised developer laptops, hijacked CI runners, or runaway agents).
+`s3cap` is a narrow control for one specific failure mode: **bulk S3 read exfiltration using valid, already-authenticated credentials** (compromised developer laptops, hijacked CI runners, or runaway agents).
 
-AWS IAM decides *whether* an identity can call `s3:GetObject`, not *how many bytes* it may download before being stopped. Even a 15-minute temporary credential can exfiltrate **>1 TB at 10 Gbps** using parallel `GetObject` requests.
+AWS IAM decides *whether* an identity can call `s3:GetObject`, not *how many bytes* it may download before being stopped.
 
 ---
 
@@ -10,37 +10,39 @@ AWS IAM decides *whether* an identity can call `s3:GetObject`, not *how many byt
 
 | Attack / Failure Mode | How `s3cap` Mitigates It |
 | :--- | :--- |
-| **Parallel bulk exfiltration ("race to drain")** | Before forwarding a single byte, `s3cap` runs an upstream `HEAD` to determine exact `Content-Length` (or `Range` length) and executes an atomic SQLite `BEGIN IMMEDIATE` reservation. 32 simultaneous 1 MiB GETs against a 10 MiB budget deliver **exactly 10 MiB (0 bytes overshoot)**. |
-| **Slow/large object memory exhaustion** | Streaming uses a pooled 64 KiB buffer (`io.CopyBuffer`) wrapped in `io.LimitReader(body, reservedBytes)` — O(1) memory regardless of object size and hard-capped even if upstream lies about `Content-Length`. |
-| **Ledger failure / disk corruption** | **Fail-closed:** any SQLite error during `Reserve` returns `HTTP 503 BudgetLedgerUnavailable` with 0 bytes streamed. |
-| **Missing upstream `Content-Length`** | **Fail-closed:** returns `HTTP 502 MissingContentLength` with 0 bytes streamed. |
-| **Write/destructive operations through the proxy** | Read-only enforcement: anything other than `GET`/`HEAD` returns `HTTP 405 MethodNotAllowed`. |
-| **Unsigned, presigned, or replayed client requests** | Incoming AWS SigV4 header signatures are verified with constant-time comparison (`crypto/subtle.ConstantTimeCompare`) and a configurable clock-skew window (default ±15 min). Query-string presigned URLs (`?X-Amz-Signature=...`) are explicitly rejected with `HTTP 403 AccessDenied`. |
-| **Virtual-hosted vs path-style budget split** | Both `bucket.s3cap.local/key` (virtual-hosted) and `s3cap.local/bucket/key` (path-style) resolve to the same identity ledger window; SigV4 is always verified against the original client `Host` and path first. |
-| **Query-string metadata bypass on object paths** | Only service root (`/`) and bucket root (`/bucket`, `/bucket/`) are treated as metadata pass-through. Any `GET` to `/bucket/key` — regardless of query parameters such as `?policy=1` or `?list-type=2` — always goes through atomic byte-budget enforcement. |
-| **Plaintext credentials & DB exposure** | `s3cap.yaml` supports strict `${ENV_VAR}` secret expansion (fails closed if unset), warns on permissive config modes, enforces `0600` on the SQLite ledger file, XML-escapes all error responses, and never leaks internal DB error strings to clients. |
-| **Client abort accounting drift** | On mid-stream disconnect, `Finalize` runs with `context.Background()` to release unused reserved bytes and charge only actual bytes delivered. |
+| **Parallel bulk exfiltration ("race to drain")** | Pre-flight upstream `HEAD` determines `Content-Length` (or strict `Range` length) and executes an atomic SQLite WAL (`synchronous=FULL`) `BEGIN IMMEDIATE` reservation *before* forwarding any bytes. |
+| **Invalid / inverted / overflow `Range` bypass** | Unsatisfiable ranges return `416 InvalidRange` locally; invalid/inverted/multi-range headers are stripped before upstream `GET` and billed at full object size. `io.LimitReader(body, reservedBytes)` is always active on allowed requests (including 0-byte objects), and upstream `Content-Length > reservedBytes` fails closed with `502`. |
+| **Cross-bucket privilege escalation** | Every identity must declare explicit `allowed_prefixes` (deny-by-default), enforced on objects and bucket listings. Bucket subresources (`?policy`, `?acl`, `?cors`, `?lifecycle`, `?uploads`, `?versions`) are blocked. |
+| **Query-string metadata bypass on object paths** | Only `/` and `/bucket` (bucket root) are metadata-only. Any `GET` to `/bucket/key` — including `/b//` or `?policy=1` / `?list-type=2` — always goes through atomic byte-budget enforcement. |
+| **Silent gzip truncation & redirect credential leaks** | Upstream transport sets `DisableCompression: true` (preserving `Content-Encoding: gzip` byte-for-byte) and disables HTTP redirects (`http.ErrUseLastResponse`). Upstream requires `https://` by default unless `allow_insecure_http: true` is opted in. |
+| **Ledger failure / client-abort lockup** | `Reserve` errors fail closed (`503 BudgetLedgerUnavailable`, 0 bytes, in both `enforce` and `observe` modes). Transactions use `context.WithoutCancel` + 5s timeout so client disconnects never wedge the SQLite writer connection. |
+| **Plaintext credentials & DB exposure** | `s3cap.yaml` supports strict `${ENV_VAR}` secret expansion (fails closed if unset), warns on permissive config modes, pre-creates the SQLite ledger with `0600` (including `-wal`/`-shm`), XML-escapes error responses, and never leaks internal DB/upstream error strings to clients. |
+| **SigV4 scope & timestamp abuse** | Enforces constant-time signature comparison, mandatory signed `host` and `x-amz-date`, `Credential` `DateStamp == X-Amz-Date`, expected `region` and `service=s3`, configurable timestamp skew window (default ±15 min), and rejects query-string presigned URLs (`403`). |
 
 ---
 
-## 2. What `s3cap` Does NOT Stop (Out of Scope)
+## 2. What `s3cap` Does NOT Stop (Out of Scope in v0.1)
 
 1. **Direct S3 bypass without a Bucket Policy:**
-   If a compromised identity can still reach `https://s3.<region>.amazonaws.com` directly, it can bypass `s3cap`.
-   **Required control:** attach `examples/bucket-policy.json` (explicit `Deny` on `s3:GetObject` where `aws:PrincipalArn != s3cap-proxy-role`). Run `s3cap scan` to verify direct access is blocked.
-2. **Exfiltration *within* the configured budget:**
-   If an identity has a 50 GiB/hour budget, a stolen credential can still download up to 50 GiB before hitting `403 EgressBudgetExceeded`. `s3cap` caps the blast radius; it does not replace IAM least privilege or endpoint security.
-3. **Slow-drip exfiltration across multiple windows:**
-   An attacker with persistent access across many hours/days can drain `budget_bytes` per window. Pair `s3cap` audit logs (`audit_events` table) with alerting on repeated `deny` / high-utilization windows.
-4. **Multi-node distributed budget state (v0.1):**
-   `s3cap` v0.1 uses a single-node SQLite WAL ledger. Running multiple independent `s3cap` instances behind a load balancer without shared state multiplies the effective budget by the number of nodes.
-5. **Compromise of the `s3cap` host or proxy IAM credentials:**
-   The `s3cap` process holds upstream S3 read credentials. Run it in an isolated network/host boundary with restricted SSH/admin access.
-6. **Non-S3 exfiltration paths:**
-   `s3cap` governs S3 `GetObject` egress only. It does not inspect databases, Git repositories, or EBS snapshots.
+   If a compromised identity can reach `https://s3.<region>.amazonaws.com` directly, it can bypass `s3cap`.
+   **Required control:** attach `examples/bucket-policy.json` (explicit `Deny` on **both** `s3:GetObject` and `s3:GetObjectVersion` where `aws:PrincipalArn` is not `s3cap-egress-proxy` or your documented `break-glass-admin` role).
+2. **Fixed-window boundary bursts (up to 2× budget):**
+   v0.1 uses fixed aligned time windows (`window_seconds`). An attacker can download `budget_bytes` at `T-1s` and another `budget_bytes` at `T+1s` across a window boundary.
+3. **Replay within the timestamp skew window:**
+   The ±15 min clock-skew check limits the replay window; it is **not** nonce-based single-use replay prevention. Always terminate TLS in front of `s3cap` in production so client SigV4 headers cannot be sniffed in transit.
+4. **Client STS federation & upstream IAM role auto-refresh:**
+   v0.1 maps local SigV4 keys in `s3cap.yaml` to a separate upstream S3 credential. It does not validate client AWS STS session tokens or auto-refresh expiring upstream STS credentials.
+5. **Metadata (`ListObjectsV2` / `HEAD`) exfiltration:**
+   Key names and sizes returned by authorized `ListObjectsV2` calls are not byte-budgeted.
+6. **Multi-node distributed budget state (v0.1):**
+   v0.1 uses a single-node SQLite WAL ledger. Running multiple independent `s3cap` instances without shared state multiplies the effective budget by the number of nodes.
+7. **Exfiltration *within* the configured budget / slow-drip across windows:**
+   `s3cap` caps blast radius per window; monitor `s3cap_requests_denied_total` and `audit_events` for repeated exhaustion.
+8. **Compromise of the `s3cap` host or proxy IAM credentials:**
+   Run `s3cap` in an isolated network/host boundary with restricted admin access.
 
 ---
 
 ## 3. Auditability & Dependency Surface
 
-`s3cap` is written in pure Go using the Go standard library for HTTP, TLS 1.2+, SHA-256, and HMAC-SHA256. External runtime dependencies are intentionally minimal: `gopkg.in/yaml.v3` (config) and `modernc.org/sqlite` (pure-Go SQLite, zero CGo).
+`s3cap` uses the Go standard library for HTTP, TLS 1.2+, SHA-256, and HMAC-SHA256, with 2 direct external dependencies: `gopkg.in/yaml.v3` and `modernc.org/sqlite` (pure-Go SQLite, zero CGo).

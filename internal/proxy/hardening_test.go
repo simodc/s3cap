@@ -82,17 +82,19 @@ func TestVirtualHostedStylePresignedRejectAndMetrics(t *testing.T) {
 		SQLitePath:         dbPath,
 		VirtualHostDomains: []string{"s3cap.local"},
 		Upstream: config.UpstreamConfig{
-			Endpoint:  upstream.URL,
-			Region:    "us-east-1",
-			AccessKey: "AKIA_UP",
-			SecretKey: "SECRET_UP",
+			Endpoint:          upstream.URL,
+			Region:            "us-east-1",
+			AccessKey:         "AKIA_UP",
+			SecretKey:         "SECRET_UP",
+			AllowInsecureHTTP: true,
 		},
 		Identities: []config.IdentityConfig{{
-			Name:          "vh-agent",
-			AccessKey:     "AKIA_VH",
-			SecretKey:     "SECRET_VH",
-			BudgetBytes:   5000, // allows 1x 4096B GET, denies 2nd
-			WindowSeconds: 3600,
+			Name:            "vh-agent",
+			AccessKey:       "AKIA_VH",
+			SecretKey:       "SECRET_VH",
+			BudgetBytes:     5000, // allows 1x 4096B GET, denies 2nd
+			WindowSeconds:   3600,
+			AllowedPrefixes: []string{"weights/"},
 		}},
 	}
 	if err := cfg.Validate(); err != nil {

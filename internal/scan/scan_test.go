@@ -48,7 +48,7 @@ func TestBucketPolicyBlocksDirectAccess(t *testing.T) {
 			map[string]any{
 				"Effect":    "Deny",
 				"Principal": "*",
-				"Action":    "s3:GetObject",
+				"Action":    []any{"s3:GetObject", "s3:GetObjectVersion"},
 				"Resource":  "arn:aws:s3:::weights/*",
 				"Condition": map[string]any{
 					"StringNotEquals": map[string]any{
@@ -59,7 +59,28 @@ func TestBucketPolicyBlocksDirectAccess(t *testing.T) {
 		},
 	}
 	if !scan.BucketPolicyBlocksDirectAccess(locked, "weights") {
-		t.Fatalf("expected locked policy to be recognized as blocking direct access")
+		t.Fatalf("expected locked policy covering GetObject+GetObjectVersion to block direct access")
+	}
+
+	// Regression for CRITICAL #5: denying only s3:GetObject leaves ?versionId= open -> MUST return false.
+	missingVersionDeny := map[string]any{
+		"Version": "2012-10-17",
+		"Statement": []any{
+			map[string]any{
+				"Effect":    "Deny",
+				"Principal": "*",
+				"Action":    "s3:GetObject",
+				"Resource":  "arn:aws:s3:::weights/*",
+				"Condition": map[string]any{
+					"StringNotEquals": map[string]any{
+						"aws:PrincipalArn": "arn:aws:iam::123456789012:role/s3cap-proxy",
+					},
+				},
+			},
+		},
+	}
+	if scan.BucketPolicyBlocksDirectAccess(missingVersionDeny, "weights") {
+		t.Fatalf("policy denying only s3:GetObject without s3:GetObjectVersion must NOT report direct access blocked")
 	}
 
 	openPolicy := map[string]any{

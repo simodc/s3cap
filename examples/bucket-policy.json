@@ -5,7 +5,10 @@
       "Sid": "DenyDirectReadsOutsideS3CapProxy",
       "Effect": "Deny",
       "Principal": "*",
-      "Action": "s3:GetObject",
+      "Action": [
+        "s3:GetObject",
+        "s3:GetObjectVersion"
+      ],
       "Resource": "arn:aws:s3:::YOUR-SENSITIVE-BUCKET/*",
       "Condition": {
         "StringNotEquals": {

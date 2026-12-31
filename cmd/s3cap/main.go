@@ -93,6 +93,7 @@ func cmdServe(args []string) error {
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           p,
+		ReadTimeout:       15 * time.Second,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    64 << 10,

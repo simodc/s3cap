@@ -127,17 +127,19 @@ func Run(concurrency, objectMB int, budgetMB int64) error {
 		Mode:       config.ModeEnforce,
 		SQLitePath: dbPath,
 		Upstream: config.UpstreamConfig{
-			Endpoint:  mockS3.URL,
-			Region:    "us-east-1",
-			AccessKey: "PROXY_UPSTREAM_AK",
-			SecretKey: "PROXY_UPSTREAM_SK",
+			Endpoint:          mockS3.URL,
+			Region:            "us-east-1",
+			AccessKey:         "PROXY_UPSTREAM_AK",
+			SecretKey:         "PROXY_UPSTREAM_SK",
+			AllowInsecureHTTP: true,
 		},
 		Identities: []config.IdentityConfig{{
-			Name:          "stolen-dev-key",
-			AccessKey:     "AKIASTOLENDEV001",
-			SecretKey:     "stolen-dev-secret-key",
-			BudgetBytes:   budgetBytes,
-			WindowSeconds: 3600,
+			Name:            "stolen-dev-key",
+			AccessKey:       "AKIASTOLENDEV001",
+			SecretKey:       "stolen-dev-secret-key",
+			BudgetBytes:     budgetBytes,
+			WindowSeconds:   3600,
+			AllowedPrefixes: []string{"*"},
 		}},
 	}
 	if err := cfg.Validate(); err != nil {
@@ -182,5 +184,8 @@ func Run(concurrency, objectMB int, budgetMB int64) error {
 	fmt.Printf("  Elapsed          : %-24s|  Elapsed          : %s\n\n", direct.Elapsed.Round(time.Millisecond), capped.Elapsed.Round(time.Millisecond))
 	fmt.Printf("Result: Your token expires in 15 minutes. Without s3cap it drained %d MB in parallel.\n", totalMB)
 	fmt.Printf("        With s3cap it stopped at EXACTLY %.2f MB (%d bytes overshoot).\n", float64(capped.TotalBytes)/(1024*1024), overshoot)
+	if overshoot > 0 || capped.Other > 0 {
+		return fmt.Errorf("demo invariant failed: overshoot=%d errors=%d", overshoot, capped.Other)
+	}
 	return nil
 }

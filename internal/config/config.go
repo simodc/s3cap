@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -41,19 +42,52 @@ const (
 )
 
 type UpstreamConfig struct {
-	Endpoint     string `yaml:"endpoint"`
-	Region       string `yaml:"region"`
-	AccessKey    string `yaml:"access_key"`
-	SecretKey    string `yaml:"secret_key"`
-	SessionToken string `yaml:"session_token,omitempty"`
+	Endpoint          string `yaml:"endpoint"`
+	Region            string `yaml:"region"`
+	AccessKey         string `yaml:"access_key"`
+	SecretKey         string `yaml:"secret_key"`
+	SessionToken      string `yaml:"session_token,omitempty"`
+	AllowInsecureHTTP bool   `yaml:"allow_insecure_http,omitempty"`
 }
 
 type IdentityConfig struct {
-	Name          string `yaml:"name"`
-	AccessKey     string `yaml:"access_key"`
-	SecretKey     string `yaml:"secret_key"`
-	BudgetBytes   int64  `yaml:"budget_bytes"`
-	WindowSeconds int64  `yaml:"window_seconds"`
+	Name            string   `yaml:"name"`
+	AccessKey       string   `yaml:"access_key"`
+	SecretKey       string   `yaml:"secret_key"`
+	BudgetBytes     int64    `yaml:"budget_bytes"`
+	WindowSeconds   int64    `yaml:"window_seconds"`
+	AllowedPrefixes []string `yaml:"allowed_prefixes"`
+}
+
+// AllowsObjectPath enforces deny-by-default prefix authorization on an object path ("/bucket/key").
+func (id IdentityConfig) AllowsObjectPath(upstreamPath string) bool {
+	if len(id.AllowedPrefixes) == 0 {
+		return false
+	}
+	trimmed := strings.TrimPrefix(upstreamPath, "/")
+	for _, p := range id.AllowedPrefixes {
+		if p == "*" {
+			return true
+		}
+		if strings.HasPrefix(trimmed, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowsBucketList returns true if the identity has at least one allowed prefix inside bucket.
+func (id IdentityConfig) AllowsBucketList(bucket string) bool {
+	if bucket == "" || len(id.AllowedPrefixes) == 0 {
+		return false
+	}
+	bucketPrefix := bucket + "/"
+	for _, p := range id.AllowedPrefixes {
+		if p == "*" || p == bucketPrefix || strings.HasPrefix(p, bucketPrefix) {
+			return true
+		}
+	}
+	return false
 }
 
 type Config struct {
@@ -128,6 +162,9 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.SQLitePath) == "" {
 		c.SQLitePath = "./s3cap.db"
 	}
+	if c.MaxClockSkewSeconds < 0 {
+		return fmt.Errorf("max_clock_skew_seconds cannot be negative (%d)", c.MaxClockSkewSeconds)
+	}
 	if c.MaxClockSkewSeconds == 0 {
 		c.MaxClockSkewSeconds = 900
 	}
@@ -140,6 +177,16 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.Upstream.Endpoint) == "" {
 		return fmt.Errorf("upstream.endpoint cannot be empty")
 	}
+	upURL, err := url.Parse(strings.TrimRight(c.Upstream.Endpoint, "/"))
+	if err != nil {
+		return fmt.Errorf("invalid upstream.endpoint: %w", err)
+	}
+	if upURL.Scheme != "https" && !(upURL.Scheme == "http" && c.Upstream.AllowInsecureHTTP) {
+		return fmt.Errorf("upstream.endpoint must use https (set upstream.allow_insecure_http: true only for local dev/testing)")
+	}
+	if upURL.Path != "" && upURL.Path != "/" {
+		return fmt.Errorf("upstream.endpoint must not contain a bucket/path component (%q)", upURL.Path)
+	}
 	if strings.TrimSpace(c.Upstream.Region) == "" {
 		c.Upstream.Region = "us-east-1"
 	}
@@ -147,7 +194,8 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("at least one identity must be configured")
 	}
 	seen := make(map[string]string, len(c.Identities))
-	for _, id := range c.Identities {
+	for i := range c.Identities {
+		id := &c.Identities[i]
 		if strings.TrimSpace(id.Name) == "" {
 			return fmt.Errorf("identity name cannot be empty")
 		}
@@ -159,6 +207,16 @@ func (c *Config) Validate() error {
 		}
 		if id.BudgetBytes < 0 {
 			return fmt.Errorf("identity %q has negative budget_bytes", id.Name)
+		}
+		if len(id.AllowedPrefixes) == 0 {
+			return fmt.Errorf("identity %q must configure at least one allowed_prefixes entry (deny-by-default)", id.Name)
+		}
+		for j, p := range id.AllowedPrefixes {
+			norm := strings.TrimPrefix(strings.TrimSpace(p), "/")
+			if norm == "" {
+				return fmt.Errorf("identity %q has empty allowed_prefixes entry", id.Name)
+			}
+			id.AllowedPrefixes[j] = norm
 		}
 		if prev, dup := seen[id.AccessKey]; dup {
 			return fmt.Errorf("duplicate access_key %q (identities %q and %q)", id.AccessKey, prev, id.Name)

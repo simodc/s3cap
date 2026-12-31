@@ -139,12 +139,15 @@ upstream:
   region: "us-east-1"
   access_key: "AKIA_UPSTREAM"
   secret_key: "SECRET_UPSTREAM"
+  allow_insecure_http: true
 identities:
   - name: "boto3-agent"
     access_key: "AKIA_BOTO3_TEST"
     secret_key: "SECRET_BOTO3_TEST_KEY"
     budget_bytes: {budget}
     window_seconds: 3600
+    allowed_prefixes:
+      - "models/"
 """,
             encoding="utf-8",
         )

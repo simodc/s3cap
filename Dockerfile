@@ -1,9 +1,10 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.22-alpine AS builder
+FROM golang:1.24-alpine AS builder
 WORKDIR /src
 
-RUN apk add --no-cache ca-certificates
+RUN apk add --no-cache ca-certificates && \
+    mkdir -p /data && chown 65532:65532 /data
 
 COPY go.mod go.sum ./
 RUN go mod download
@@ -15,9 +16,12 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/s3cap .
 
 FROM scratch
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder --chown=65532:65532 /data /data
 COPY --from=builder /out/s3cap /usr/local/bin/s3cap
 
 USER 65532:65532
+WORKDIR /data
+VOLUME ["/data"]
 EXPOSE 9000 9090
 ENTRYPOINT ["/usr/local/bin/s3cap"]
 CMD ["serve", "--config", "/etc/s3cap/s3cap.yaml"]

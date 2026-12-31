@@ -98,17 +98,22 @@ upstream:
   region: "us-east-1"
   access_key: "AKIA_REAL_UPSTREAM"
   secret_key: "SECRET_REAL_UPSTREAM_KEY"
+  allow_insecure_http: true
 identities:
   - name: "boto3-real"
     access_key: "AKIA_BOTO3_REAL"
     secret_key: "SECRET_BOTO3_REAL_KEY"
     budget_bytes: {1024 * 1024 + 4096}
     window_seconds: 3600
+    allowed_prefixes:
+      - "models/"
   - name: "rclone-real"
     access_key: "AKIA_RCLONE_REAL"
     secret_key: "SECRET_RCLONE_REAL_KEY"
     budget_bytes: {1024 * 1024 + 100}
     window_seconds: 3600
+    allowed_prefixes:
+      - "models/"
 """,
             encoding="utf-8",
         )

@@ -30,16 +30,21 @@ upstream:
   secret_key: "${S3CAP_UPSTREAM_SECRET_KEY}"
   # session_token: "${S3CAP_UPSTREAM_SESSION_TOKEN}"  # optional for STS temporary credentials
 
-# Per-identity download byte budgets.
+# Per-identity download byte budgets + deny-by-default prefix authorization.
 identities:
   - name: "ml-staging-dev"
     access_key: "${S3CAP_ML_STAGING_ACCESS_KEY}"
     secret_key: "${S3CAP_ML_STAGING_SECRET_KEY}"
     budget_bytes: 53687091200   # 50 GiB / hour
     window_seconds: 3600
+    allowed_prefixes:
+      - "acme-model-weights-prod/"
+      - "acme-eval-datasets-staging/"
 
   - name: "ci-eval-runner"
     access_key: "${S3CAP_CI_RUNNER_ACCESS_KEY}"
     secret_key: "${S3CAP_CI_RUNNER_SECRET_KEY}"
     budget_bytes: 21474836480   # 20 GiB / hour
     window_seconds: 3600
+    allowed_prefixes:
+      - "acme-eval-datasets-staging/"

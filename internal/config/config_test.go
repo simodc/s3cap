@@ -25,6 +25,8 @@ identities:
     secret_key: "${S3CAP_TEST_ID_SK}"
     budget_bytes: 1048576
     window_seconds: 3600
+    allowed_prefixes:
+      - "models/"
 `
 	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)

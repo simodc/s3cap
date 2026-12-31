@@ -196,7 +196,19 @@ func ComputeSignature(
 	return hex.EncodeToString(hmacSHA256(key, []byte(stringToSign))), nil
 }
 
+// VerifyScope enforces that the SigV4 Credential scope matches the expected region and service.
+func VerifyScope(auth *ParsedAuth, expectedRegion, expectedService string) error {
+	if expectedService != "" && auth.Service != expectedService {
+		return fmt.Errorf("unexpected SigV4 service %q (expected %q)", auth.Service, expectedService)
+	}
+	if expectedRegion != "" && auth.Region != expectedRegion {
+		return fmt.Errorf("unexpected SigV4 region %q (expected %q)", auth.Region, expectedRegion)
+	}
+	return nil
+}
+
 // VerifyRequest validates an incoming AWS SigV4 HTTP request using constant-time comparison.
+// Enforces mandatory signed headers (host, x-amz-date) and credential DateStamp == X-Amz-Date date.
 func VerifyRequest(r *http.Request, auth *ParsedAuth, secretKey string, now time.Time, maxSkewSec int64) error {
 	amzDate := r.Header.Get("X-Amz-Date")
 	if amzDate == "" {
@@ -205,6 +217,23 @@ func VerifyRequest(r *http.Request, auth *ParsedAuth, secretKey string, now time
 	reqTime, err := time.Parse("20060102T150405Z", amzDate)
 	if err != nil {
 		return errors.New("invalid x-amz-date format")
+	}
+	if len(amzDate) < 8 || auth.DateStamp != amzDate[:8] {
+		return errors.New("credential date scope does not match x-amz-date")
+	}
+	hasHost, hasDate := false, false
+	for _, h := range auth.SignedHeaders {
+		if h == "host" {
+			hasHost = true
+		} else if h == "x-amz-date" {
+			hasDate = true
+		}
+	}
+	if !hasHost || !hasDate {
+		return errors.New("SigV4 SignedHeaders must include both host and x-amz-date")
+	}
+	if maxSkewSec < 0 {
+		return errors.New("invalid negative maxSkewSec")
 	}
 	if maxSkewSec > 0 {
 		skew := now.UTC().Sub(reqTime).Seconds()
