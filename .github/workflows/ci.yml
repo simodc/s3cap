@@ -38,8 +38,9 @@ jobs:
 
       - name: Real S3-compatible server E2E test (rclone serve s3 + boto3 + rclone)
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq rclone
+          go install github.com/rclone/rclone@v1.69.1
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          rclone version
           python3 tests/real_s3_rclone_e2e.py
 
       - name: Container build & non-root smoke test
