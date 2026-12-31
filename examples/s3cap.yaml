@@ -22,23 +22,24 @@ virtual_host_domains:
 
 # Real S3 (or S3-compatible) upstream using the dedicated proxy IAM identity.
 # Pair this with examples/bucket-policy.json so clients cannot bypass s3cap.
+# Use ${ENV_VAR} placeholders so no credentials are ever stored in plaintext on disk.
 upstream:
   endpoint: "https://s3.us-east-1.amazonaws.com"
   region: "us-east-1"
-  access_key: "AKIA_REPLACE_WITH_PROXY_ROLE_KEY"
-  secret_key: "REPLACE_WITH_PROXY_ROLE_SECRET"
-  # session_token: ""  # optional for STS temporary credentials
+  access_key: "${S3CAP_UPSTREAM_ACCESS_KEY}"
+  secret_key: "${S3CAP_UPSTREAM_SECRET_KEY}"
+  # session_token: "${S3CAP_UPSTREAM_SESSION_TOKEN}"  # optional for STS temporary credentials
 
 # Per-identity download byte budgets.
 identities:
   - name: "ml-staging-dev"
-    access_key: "AKIA_ML_STAGING_DEV"
-    secret_key: "REPLACE_WITH_CLIENT_SECRET"
+    access_key: "${S3CAP_ML_STAGING_ACCESS_KEY}"
+    secret_key: "${S3CAP_ML_STAGING_SECRET_KEY}"
     budget_bytes: 53687091200   # 50 GiB / hour
     window_seconds: 3600
 
   - name: "ci-eval-runner"
-    access_key: "AKIA_CI_EVAL_RUNNER"
-    secret_key: "REPLACE_WITH_CLIENT_SECRET"
+    access_key: "${S3CAP_CI_RUNNER_ACCESS_KEY}"
+    secret_key: "${S3CAP_CI_RUNNER_SECRET_KEY}"
     budget_bytes: 21474836480   # 20 GiB / hour
     window_seconds: 3600

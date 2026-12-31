@@ -3,10 +3,35 @@ package config
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
+
+var envVarRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+// expandEnvStrict expands ${VAR_NAME} placeholders using the process environment.
+// Fails closed if any referenced variable is unset or empty.
+func expandEnvStrict(val, field string) (string, error) {
+	if !strings.Contains(val, "${") {
+		return val, nil
+	}
+	var missing []string
+	out := envVarRe.ReplaceAllStringFunc(val, func(match string) string {
+		name := match[2 : len(match)-1]
+		v, ok := os.LookupEnv(name)
+		if !ok || v == "" {
+			missing = append(missing, name)
+			return ""
+		}
+		return v
+	})
+	if len(missing) > 0 {
+		return "", fmt.Errorf("config field %s references unset/empty environment variable(s): %s", field, strings.Join(missing, ", "))
+	}
+	return out, nil
+}
 
 type Mode string
 
@@ -44,6 +69,9 @@ type Config struct {
 }
 
 func Load(path string) (*Config, error) {
+	if info, err := os.Stat(path); err == nil && info.Mode().Perm()&0o077 != 0 {
+		fmt.Fprintf(os.Stderr, "s3cap warning: config file %s has permissive mode %04o (recommend chmod 0600)\n", path, info.Mode().Perm())
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
@@ -52,10 +80,39 @@ func Load(path string) (*Config, error) {
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("parse YAML config: %w", err)
 	}
+	if err := cfg.expandSecrets(); err != nil {
+		return nil, err
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+func (c *Config) expandSecrets() error {
+	var err error
+	if c.Upstream.AccessKey, err = expandEnvStrict(c.Upstream.AccessKey, "upstream.access_key"); err != nil {
+		return err
+	}
+	if c.Upstream.SecretKey, err = expandEnvStrict(c.Upstream.SecretKey, "upstream.secret_key"); err != nil {
+		return err
+	}
+	if c.Upstream.SessionToken, err = expandEnvStrict(c.Upstream.SessionToken, "upstream.session_token"); err != nil {
+		return err
+	}
+	for i := range c.Identities {
+		label := fmt.Sprintf("identities[%d]", i)
+		if c.Identities[i].Name != "" {
+			label = fmt.Sprintf("identities[%q]", c.Identities[i].Name)
+		}
+		if c.Identities[i].AccessKey, err = expandEnvStrict(c.Identities[i].AccessKey, label+".access_key"); err != nil {
+			return err
+		}
+		if c.Identities[i].SecretKey, err = expandEnvStrict(c.Identities[i].SecretKey, label+".secret_key"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *Config) Validate() error {

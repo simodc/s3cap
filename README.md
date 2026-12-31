@@ -1,10 +1,16 @@
 # s3cap
 
+[![CI](https://github.com/simodc/s3cap/actions/workflows/ci.yml/badge.svg)](https://github.com/simodc/s3cap/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Go 1.22+](https://img.shields.io/badge/Go-1.22%2B-00ADD8.svg)](go.mod)
+
 **Drop-in read-only S3 SigV4 proxy with atomic per-identity download byte budgets — plus a read-only blast-radius scanner.**
 
 AWS IAM answers *"can this identity read this bucket?"*, never *"how many gigabytes can it download before we stop it?"*. A single stolen 15-minute STS token or CI runner credential can exfiltrate **>1 TB at 10 Gbps** in parallel before any alert fires.
 
 `s3cap` sits in front of S3 (or any S3-compatible store), verifies incoming AWS SigV4 requests, **atomically reserves** the exact byte count in a SQLite WAL ledger *before* streaming a single byte, and returns a standard S3 `403 EgressBudgetExceeded` XML error the instant a budget is reached — with **0 bytes overshoot under concurrency**.
+
+![s3cap live terminal demo](assets/demo.svg)
 
 ---
 
@@ -112,7 +118,7 @@ python3 tests/real_s3_rclone_e2e.py
 
 ## Security & Threat Model
 
-Read [`THREAT_MODEL.md`](THREAT_MODEL.md) for an explicit breakdown of what `s3cap` stops, what it does **not** stop, and why attaching `examples/bucket-policy.json` is mandatory in production.
+Read [`THREAT_MODEL.md`](THREAT_MODEL.md) for an explicit breakdown of what `s3cap` stops, what it does **not** stop, and why attaching `examples/bucket-policy.json` is mandatory in production. To report a security issue privately, see [`SECURITY.md`](SECURITY.md).
 
 ## License
 

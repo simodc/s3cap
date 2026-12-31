@@ -94,6 +94,8 @@ func cmdServe(args []string) error {
 		Addr:              cfg.Listen,
 		Handler:           p,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	var metricsSrv *http.Server

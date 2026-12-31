@@ -108,6 +108,8 @@ func TestObserveModeLogsWouldDenyWithoutBlocking(t *testing.T) {
 	defer l.Close()
 
 	stats := demo.RunParallelBurst(srv.URL, 12, "AK_DEV", "SK_DEV")
+	// Drain all active server handler goroutines so post-stream RecordAudit writes complete.
+	srv.Close()
 	if stats.OK != 12 || stats.Denied != 0 || stats.Other != 0 {
 		t.Fatalf("observe mode should allow all 12: %+v", stats)
 	}

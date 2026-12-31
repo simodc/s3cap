@@ -17,6 +17,8 @@ AWS IAM decides *whether* an identity can call `s3:GetObject`, not *how many byt
 | **Write/destructive operations through the proxy** | Read-only enforcement: anything other than `GET`/`HEAD` returns `HTTP 405 MethodNotAllowed`. |
 | **Unsigned, presigned, or replayed client requests** | Incoming AWS SigV4 header signatures are verified with constant-time comparison (`crypto/subtle.ConstantTimeCompare`) and a configurable clock-skew window (default ±15 min). Query-string presigned URLs (`?X-Amz-Signature=...`) are explicitly rejected with `HTTP 403 AccessDenied`. |
 | **Virtual-hosted vs path-style budget split** | Both `bucket.s3cap.local/key` (virtual-hosted) and `s3cap.local/bucket/key` (path-style) resolve to the same identity ledger window; SigV4 is always verified against the original client `Host` and path first. |
+| **Query-string metadata bypass on object paths** | Only service root (`/`) and bucket root (`/bucket`, `/bucket/`) are treated as metadata pass-through. Any `GET` to `/bucket/key` — regardless of query parameters such as `?policy=1` or `?list-type=2` — always goes through atomic byte-budget enforcement. |
+| **Plaintext credentials & DB exposure** | `s3cap.yaml` supports strict `${ENV_VAR}` secret expansion (fails closed if unset), warns on permissive config modes, enforces `0600` on the SQLite ledger file, XML-escapes all error responses, and never leaks internal DB error strings to clients. |
 | **Client abort accounting drift** | On mid-stream disconnect, `Finalize` runs with `context.Background()` to release unused reserved bytes and charge only actual bytes delivered. |
 
 ---

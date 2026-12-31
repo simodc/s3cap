@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
+	"os"
 	"sync"
 
 	_ "modernc.org/sqlite"
@@ -62,6 +64,9 @@ func Open(path string) (*Ledger, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("init sqlite schema: %w", err)
 	}
+	if path != "" && path != ":memory:" {
+		_ = os.Chmod(path, 0o600)
+	}
 	return &Ledger{db: db}, nil
 }
 
@@ -77,6 +82,9 @@ func (l *Ledger) Close() error {
 func (l *Ledger) Reserve(ctx context.Context, identity string, windowSec, budgetBytes, bytesNeeded, nowUnix int64) (ReserveResult, error) {
 	if windowSec <= 0 {
 		return ReserveResult{}, fmt.Errorf("invalid windowSec=%d", windowSec)
+	}
+	if bytesNeeded < 0 {
+		return ReserveResult{}, fmt.Errorf("invalid negative bytesNeeded=%d", bytesNeeded)
 	}
 	winStart := nowUnix - ((nowUnix%windowSec + windowSec) % windowSec)
 
@@ -116,6 +124,15 @@ func (l *Ledger) Reserve(ctx context.Context, identity string, windowSec, budget
 	}
 
 	current := used + reserved
+	if bytesNeeded > math.MaxInt64-current {
+		return ReserveResult{
+			Allowed:         false,
+			WindowStart:     winStart,
+			ReservedBytes:   0,
+			UsedAndReserved: current,
+			BudgetBytes:     budgetBytes,
+		}, nil
+	}
 	projected := current + bytesNeeded
 	if projected > budgetBytes {
 		return ReserveResult{

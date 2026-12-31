@@ -1,13 +1,16 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -157,28 +160,31 @@ func upstreamHeadErrorCode(status int) string {
 	}
 }
 
+func xmlEscape(s string) string {
+	var b bytes.Buffer
+	_ = xml.EscapeText(&b, []byte(s))
+	return b.String()
+}
+
 func writeS3Error(w http.ResponseWriter, status int, code, message string) {
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(status)
 	fmt.Fprintf(w,
 		`<?xml version="1.0" encoding="UTF-8"?><Error><Code>%s</Code><Message>%s</Message></Error>`,
-		code, message,
+		xmlEscape(code), xmlEscape(message),
 	)
 }
 
-func isObjectGet(path, rawQuery string) bool {
+// isObjectGet returns true for ANY path that addresses an object key (/bucket/key).
+// Query parameters on an object path (e.g. ?policy=1, ?list-type=2) MUST NEVER bypass
+// byte-budget enforcement because S3 ignores unknown query parameters on GetObject.
+// Only service root (/) and bucket root (/bucket or /bucket/) are metadata-only.
+func isObjectGet(path, _ string) bool {
 	trimmed := strings.Trim(path, "/")
-	if !strings.Contains(trimmed, "/") {
-		return false // ListBuckets or bucket-level ListObjects
+	if trimmed == "" {
+		return false // ListBuckets
 	}
-	if strings.Contains(rawQuery, "list-type=") ||
-		strings.Contains(rawQuery, "uploads") ||
-		strings.Contains(rawQuery, "policy") ||
-		strings.Contains(rawQuery, "location") ||
-		strings.Contains(rawQuery, "versioning") {
-		return false
-	}
-	return true
+	return strings.Contains(trimmed, "/")
 }
 
 func parseRangeLength(rangeHdr string, totalLen int64) (int64, bool) {
@@ -363,9 +369,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Step 2: Atomic SQLite pre-reservation BEFORE forwarding any bytes.
 	res, err := p.ledger.Reserve(ctx, identity.Name, identity.WindowSeconds, identity.BudgetBytes, bytesNeeded, nowUnix)
 	if err != nil {
-		// Fail-closed on ANY SQLite error.
+		// Fail-closed on ANY SQLite error without leaking internal DB details to clients.
 		p.metrics.FailClosed.Add(1)
-		writeS3Error(w, http.StatusServiceUnavailable, "BudgetLedgerUnavailable", "Fail-closed: "+err.Error())
+		fmt.Fprintf(os.Stderr, "s3cap fail-closed ledger error for identity %q: %v\n", identity.Name, err)
+		writeS3Error(w, http.StatusServiceUnavailable, "BudgetLedgerUnavailable", "Fail-closed: budget ledger unavailable.")
 		return
 	}
 

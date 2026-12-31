@@ -158,6 +158,20 @@ func TestVirtualHostedStylePresignedRejectAndMetrics(t *testing.T) {
 		t.Fatalf("expected 403 on cross-style budget exhaustion, got %d", pathResp.StatusCode)
 	}
 
+	// 4b. Anti-bypass regression: query parameters on an object path MUST NEVER bypass budget!
+	for _, q := range []string{"policy=1", "list-type=2", "uploads=", "location=", "versioning="} {
+		bypassReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/weights/shard.bin?"+q, nil)
+		sigv4.SignRequest(bypassReq, "AKIA_VH", "SECRET_VH", "", "us-east-1", "s3", time.Now().UTC())
+		bResp, err := http.DefaultClient.Do(bypassReq)
+		if err != nil {
+			t.Fatalf("bypass test %s: %v", q, err)
+		}
+		_ = bResp.Body.Close()
+		if bResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("SECURITY BYPASS: object GET with ?%s returned %d instead of 403", q, bResp.StatusCode)
+		}
+	}
+
 	// 5. Verify /healthz and /metrics Prometheus counters
 	hzResp, err := http.Get(metricsSrv.URL + "/healthz")
 	if err != nil || hzResp.StatusCode != http.StatusOK {
@@ -175,7 +189,7 @@ func TestVirtualHostedStylePresignedRejectAndMetrics(t *testing.T) {
 	for _, want := range []string{
 		"s3cap_bytes_streamed_total 4096",
 		"s3cap_requests_allowed_total 1",
-		"s3cap_requests_denied_total 1",
+		"s3cap_requests_denied_total 6",
 		"s3cap_metadata_passthrough_total 1",
 		"s3cap_auth_denied_total 1",
 	} {
