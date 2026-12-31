@@ -36,6 +36,18 @@ jobs:
           python3 -m pip install --quiet "boto3>=1.35,<2"
           python3 tests/aws_sdk_compat.py
 
+      - name: Real S3-compatible server E2E test (rclone serve s3 + boto3 + rclone)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rclone
+          python3 tests/real_s3_rclone_e2e.py
+
+      - name: Container build & non-root smoke test
+        run: |
+          docker build -t s3cap:ci .
+          docker run --rm s3cap:ci version
+          docker run --rm s3cap:ci demo
+
       - name: Fuzz smoke test (SigV4 + Range parser)
         run: |
           go test -fuzz=FuzzSigV4Parsers -fuzztime=2s ./internal/proxy

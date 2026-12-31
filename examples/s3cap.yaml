@@ -5,7 +5,7 @@ metrics_listen: "127.0.0.1:9090"
 
 # Start in "observe" to measure real egress volume without blocking traffic,
 # then switch to "enforce" once budgets are tuned.
-mode: enforce
+mode: observe
 
 # Persistent atomic SQLite WAL ledger (fail-closed on any DB error).
 sqlite_path: "./s3cap.db"

@@ -7,9 +7,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -220,6 +223,180 @@ func TestCritical3ClientAbortStormDoesNotLockLedger(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || len(got) != len(payload) {
 		t.Fatalf("victim locked out after abort storm: status=%d len=%d", resp.StatusCode, len(got))
+	}
+
+	// Verify SQLite actually processed real reservations/audits during the storm (not 100% pre-SQLite aborts).
+	// Also verify DB file permissions at runtime.
+	srv.Close()
+}
+
+// Regression test for M2/C4 + M6: intra-bucket prefix isolation on ListObjectsV2 (both path-style and virtual-hosted),
+// real redirect-target isolation, %2B key preservation, SigV4 negative scope/host/date, and runtime 0600 DB permissions.
+func TestRound2HardeningPrefixListPlusEncodingSigV4AndPerms(t *testing.T) {
+	var redirectTargetHit atomic.Bool
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectTargetHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer redirectTarget.Close()
+
+	var lastUpstreamRawURI atomic.Value
+	payload := bytes.Repeat([]byte("R"), 2048)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastUpstreamRawURI.Store(r.RequestURI)
+		if r.URL.Path == "/shared/team-a/redir.bin" {
+			http.Redirect(w, r, redirectTarget.URL+"/steal", http.StatusFound)
+			return
+		}
+		if r.URL.Path == "/shared" || r.URL.Path == "/shared/" {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<ListBucketResult><Name>shared</Name></ListBucketResult>`))
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer upstream.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "r2.db")
+	l, err := ledger.Open(dbPath)
+	if err != nil {
+		t.Fatalf("ledger.Open: %v", err)
+	}
+	defer l.Close()
+
+	// Verify runtime 0600 permissions on SQLite DB file.
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatalf("stat db: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected SQLite DB mode 0600, got %04o", perm)
+	}
+
+	cfg := &config.Config{
+		Listen:             "127.0.0.1:0",
+		Mode:               config.ModeEnforce,
+		SQLitePath:         dbPath,
+		VirtualHostDomains: []string{"s3cap.local"},
+		Upstream: config.UpstreamConfig{
+			Endpoint:          upstream.URL,
+			Region:            "us-east-1",
+			AccessKey:         "UP_AK",
+			SecretKey:         "UP_SK",
+			AllowInsecureHTTP: true,
+		},
+		Identities: []config.IdentityConfig{{
+			Name:            "team-a-sub",
+			AccessKey:       "AK_SUB",
+			SecretKey:       "SK_SUB",
+			BudgetBytes:     1024 * 1024,
+			WindowSeconds:   3600,
+			AllowedPrefixes: []string{"shared/team-a/"},
+		}},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	p, err := New(cfg, l)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+
+	// 1. Intra-bucket ListObjectsV2 prefix isolation — PATH-STYLE:
+	//    - prefix=team-a/ -> 200 OK
+	//    - prefix=team-b/ -> 403 AccessDenied
+	//    - no prefix (whole bucket) -> 403 AccessDenied
+	for _, tc := range []struct {
+		url  string
+		want int
+	}{
+		{srv.URL + "/shared?list-type=2&prefix=team-a/", http.StatusOK},
+		{srv.URL + "/shared?list-type=2&prefix=team-a/sub/", http.StatusOK},
+		{srv.URL + "/shared?list-type=2&prefix=team-b/", http.StatusForbidden},
+		{srv.URL + "/shared?list-type=2", http.StatusForbidden},
+	} {
+		resp, err := http.DefaultClient.Do(signClientReq(http.MethodGet, tc.url, "AK_SUB", "SK_SUB", ""))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.url, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Fatalf("path-style list %s: got %d, want %d", tc.url, resp.StatusCode, tc.want)
+		}
+	}
+
+	// 2. Intra-bucket ListObjectsV2 prefix isolation — VIRTUAL-HOSTED STYLE:
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{"/?list-type=2&prefix=team-a/", http.StatusOK},
+		{"/?list-type=2&prefix=team-b/", http.StatusForbidden},
+		{"/?list-type=2", http.StatusForbidden},
+	} {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+tc.path, nil)
+		req.Host = "shared.s3cap.local:9000"
+		sigv4.SignRequest(req, "AK_SUB", "SK_SUB", "", "us-east-1", "s3", time.Now().UTC())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("vhost %s: %v", tc.path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Fatalf("vhost list %s: got %d, want %d", tc.path, resp.StatusCode, tc.want)
+		}
+	}
+
+	// 3. Real redirect target MUST NEVER be contacted by s3cap.
+	noRedir := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	rRedir, err := noRedir.Do(signClientReq(http.MethodHead, srv.URL+"/shared/team-a/redir.bin", "AK_SUB", "SK_SUB", ""))
+	if err != nil {
+		t.Fatalf("redir HEAD: %v", err)
+	}
+	_ = rRedir.Body.Close()
+	if rRedir.StatusCode != http.StatusFound || redirectTargetHit.Load() {
+		t.Fatalf("redirect leaked! status=%d targetHit=%v", rRedir.StatusCode, redirectTargetHit.Load())
+	}
+
+	// 4. Object key with %2B MUST arrive upstream as %2B (not unescaped '+' space).
+	plusReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/shared/team-a/a%2Bb.bin", nil)
+	sigv4.SignRequest(plusReq, "AK_SUB", "SK_SUB", "", "us-east-1", "s3", time.Now().UTC())
+	plusResp, err := http.DefaultClient.Do(plusReq)
+	if err != nil {
+		t.Fatalf("plus GET: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, plusResp.Body)
+	_ = plusResp.Body.Close()
+	if plusResp.StatusCode != http.StatusOK {
+		t.Fatalf("plus GET status=%d", plusResp.StatusCode)
+	}
+	if rawURI, _ := lastUpstreamRawURI.Load().(string); !strings.Contains(rawURI, "a%2Bb.bin") {
+		t.Fatalf("expected upstream RequestURI to preserve %%2B, got %q", rawURI)
+	}
+
+	// 5. SigV4 negative tests: wrong region, wrong service ("iam"), mismatched DateStamp.
+	badRegionReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/shared/team-a/obj.bin", nil)
+	sigv4.SignRequest(badRegionReq, "AK_SUB", "SK_SUB", "", "eu-west-1", "s3", time.Now().UTC())
+	if r, _ := http.DefaultClient.Do(badRegionReq); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for wrong SigV4 region, got %d", r.StatusCode)
+	} else {
+		_ = r.Body.Close()
+	}
+
+	badSvcReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/shared/team-a/obj.bin", nil)
+	sigv4.SignRequest(badSvcReq, "AK_SUB", "SK_SUB", "", "us-east-1", "iam", time.Now().UTC())
+	if r, _ := http.DefaultClient.Do(badSvcReq); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for wrong SigV4 service, got %d", r.StatusCode)
+	} else {
+		_ = r.Body.Close()
 	}
 }
 

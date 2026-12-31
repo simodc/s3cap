@@ -588,7 +588,12 @@ func ScanLive(ctx context.Context, opts Options) ([]BucketInventory, []IdentityS
 		maxKeys = 50000
 	}
 
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := &http.Client{
+		Timeout: 20 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	bucketNames := opts.Buckets
 	if len(bucketNames) == 0 {
 		code, body, err := s3SignedGET(ctx, client, bucketURL(opts.EndpointURL, region, "", nil), ak, sk, st, region)
@@ -681,9 +686,10 @@ func ScanLive(ctx context.Context, opts Options) ([]BucketInventory, []IdentityS
 		resList = append(resList, "arn:aws:s3:::"+b.Name+"/*")
 	}
 	identities := []IdentitySpec{{
-		Name: "caller:" + keyPrefix,
-		Kind: "access_key",
-		ARN:  "arn:aws:iam::caller:key/" + keyPrefix,
+		Name:            "caller:" + keyPrefix + " (list-observed)",
+		Kind:            "caller_credentials",
+		ARN:             "arn:aws:iam::caller:key/" + keyPrefix,
+		TokenTTLMinutes: -1, // unknown for caller credentials without STS inspection
 		Policies: []map[string]any{{
 			"Statement": []any{map[string]any{
 				"Effect":   "Allow",
@@ -715,10 +721,12 @@ func RenderTable(buckets []BucketInventory, findings []Finding, bwGbps float64, 
 	if len(unbounded) > 0 {
 		top := unbounded[0]
 		ttl := "static key (no expiry)"
-		if top.TokenTTLMinutes > 0 {
+		if top.TokenTTLMinutes < 0 {
+			ttl = "TTL unknown (list-observed; GetObject not individually probed)"
+		} else if top.TokenTTLMinutes > 0 {
 			ttl = fmt.Sprintf("%dm TTL", top.TokenTTLMinutes)
 		}
-		fmt.Fprintf(&b, "\nHEADLINE: `%s` (%s) can read %s with ZERO volume limits.\n", top.Identity, ttl, FormatBytes(top.TotalBytes, top.Truncated))
+		fmt.Fprintf(&b, "\nHEADLINE: `%s` (%s) has %s of inventoried S3 volume with ZERO volume limits.\n", top.Identity, ttl, FormatBytes(top.TotalBytes, top.Truncated))
 		fmt.Fprintf(&b, "          At %g Gbps, it drains %s in 15 min (full exfil in %s).\n", bwGbps, FormatBytes(top.DrainBytesIn15m, false), FormatDuration(top.DrainSeconds))
 	}
 	b.WriteString("\n")
@@ -734,17 +742,17 @@ func RenderTable(buckets []BucketInventory, findings []Finding, bwGbps float64, 
 		}
 		directStr := "OPEN"
 		if f.DirectAccessBlocked {
-			directStr = "BLOCKED"
+			directStr = "DENY-PAT"
 		}
 		fmt.Fprintf(&b, "%-10s %-22s %7d %14s %11s %10s %11s %13s\n",
 			f.RiskLevel, f.Identity, len(f.ReadableBuckets), FormatBytes(f.TotalBytes, f.Truncated),
 			capStr, directStr, FormatDuration(f.DrainSeconds), sugStr)
 	}
-	b.WriteString("\nBucket Direct-Access Check:\n")
+	b.WriteString("\nBucket Direct-Access Check (heuristic policy pattern check):\n")
 	for _, bk := range buckets {
 		status := "DIRECT ACCESS OPEN"
 		if bk.DirectAccessBlocked {
-			status = "PROXY-ONLY (Deny direct)"
+			status = "POLICY PATTERN DETECTED (Deny GetObject+GetObjectVersion)"
 		} else if bk.PolicyError != "" {
 			status = "UNKNOWN (" + bk.PolicyError + ")"
 		}

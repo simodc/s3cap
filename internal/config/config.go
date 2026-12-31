@@ -78,12 +78,25 @@ func (id IdentityConfig) AllowsObjectPath(upstreamPath string) bool {
 
 // AllowsBucketList returns true if the identity has at least one allowed prefix inside bucket.
 func (id IdentityConfig) AllowsBucketList(bucket string) bool {
+	return id.AllowsBucketListPrefix(bucket, "")
+}
+
+// AllowsBucketListPrefix enforces intra-bucket prefix scoping on ListObjectsV2/ListObjects:
+//   - If the identity has "*" or "<bucket>/", any listing inside <bucket> is allowed.
+//   - If the identity is restricted to sub-prefixes like "<bucket>/team-a/", listing is ONLY
+//     allowed when the requested query `prefix` falls inside an allowed prefix (e.g. "team-a/" or "team-a/sub/").
+//     Listing without `prefix=` or with a sibling prefix ("team-b/") is denied (403).
+func (id IdentityConfig) AllowsBucketListPrefix(bucket, queryPrefix string) bool {
 	if bucket == "" || len(id.AllowedPrefixes) == 0 {
 		return false
 	}
 	bucketPrefix := bucket + "/"
+	reqFull := bucketPrefix + strings.TrimPrefix(queryPrefix, "/")
 	for _, p := range id.AllowedPrefixes {
-		if p == "*" || p == bucketPrefix || strings.HasPrefix(p, bucketPrefix) {
+		if p == "*" || p == bucketPrefix {
+			return true
+		}
+		if strings.HasPrefix(p, bucketPrefix) && strings.HasPrefix(reqFull, p) {
 			return true
 		}
 	}

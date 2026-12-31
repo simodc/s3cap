@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/simodc/s3cap/actions/workflows/ci.yml/badge.svg)](https://github.com/simodc/s3cap/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Go 1.24+](https://img.shields.io/badge/Go-1.24%2B-00ADD8.svg)](go.mod)
+[![Go 1.22+](https://img.shields.io/badge/Go-1.22%2B-00ADD8.svg)](go.mod)
 
 **Drop-in read-only S3 SigV4 proxy with atomic per-identity download byte budgets — plus a read-only blast-radius scanner.**
 

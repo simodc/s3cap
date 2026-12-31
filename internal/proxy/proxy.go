@@ -396,14 +396,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		if !identity.AllowsBucketList(bucket) {
-			p.metrics.AuthDenied.Add(1)
-			writeS3Error(w, http.StatusForbidden, "AccessDenied", "Identity is not authorized for this bucket.")
-			return
-		}
-		if r.Method == http.MethodGet && !isAllowedBucketMetadataQuery(r.URL.Query()) {
+		q := r.URL.Query()
+		if r.Method == http.MethodGet && !isAllowedBucketMetadataQuery(q) {
 			p.metrics.AuthDenied.Add(1)
 			writeS3Error(w, http.StatusForbidden, "AccessDenied", "Bucket subresource queries are blocked by s3cap.")
+			return
+		}
+		if !identity.AllowsBucketListPrefix(bucket, q.Get("prefix")) {
+			p.metrics.AuthDenied.Add(1)
+			writeS3Error(w, http.StatusForbidden, "AccessDenied", "Identity is not authorized to list this bucket or prefix.")
 			return
 		}
 	}
