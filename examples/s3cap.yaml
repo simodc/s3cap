@@ -26,6 +26,9 @@ virtual_host_domains:
 upstream:
   endpoint: "https://s3.us-east-1.amazonaws.com"
   region: "us-east-1"
+  # Cloudflare R2 example:
+  # endpoint: "https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
+  # region: "auto"
   access_key: "${S3CAP_UPSTREAM_ACCESS_KEY}"
   secret_key: "${S3CAP_UPSTREAM_SECRET_KEY}"
   # session_token: "${S3CAP_UPSTREAM_SESSION_TOKEN}"  # optional for STS temporary credentials

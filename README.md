@@ -87,7 +87,7 @@ go build -o s3cap ./cmd/s3cap
 
 - **Go stdlib data-plane** (HTTP, TLS 1.2+, SHA-256, HMAC-SHA256) with 2 direct dependencies (`gopkg.in/yaml.v3`, `modernc.org/sqlite`).
 - **Loopback benchmark (`BenchmarkProxy1MBObject` on Ryzen 5 3450U, mock upstream):** ~328 MB/s (~3.2 ms/op for 1 MiB including HEAD pre-flight, SigV4 verify + re-sign, and SQLite WAL reserve/finalize/audit; ~100 KB/op allocated). *Note: loopback benchmark against local mock S3, not live AWS S3.*
-- **Automated E2E suites:** verified against local mock S3 with `boto3` (`tests/aws_sdk_compat.py`) and against a local S3-compatible server (`rclone serve s3` + `boto3` + `rclone` client + Prometheus `/metrics` + `SIGTERM` in `tests/real_s3_rclone_e2e.py`).
+- **Automated E2E suites:** verified against local mock S3 with `boto3` (`tests/aws_sdk_compat.py`), against a local S3-compatible server (`rclone serve s3` + `boto3` + `rclone` client + Prometheus `/metrics` + `SIGTERM` in `tests/real_s3_rclone_e2e.py`), and live against **Cloudflare R2** (`region: "auto"`, `boto3` + `rclone`, intra-bucket prefix isolation, `Range` SHA-256, `403 EgressBudgetExceeded`, `405 MethodNotAllowed`, exact SQLite ledger & `/metrics`).
 - **Container-ready:** multi-stage `scratch` [`Dockerfile`](Dockerfile) (`CGO_ENABLED=0`, non-root `65532:65532`, writable `/data` volume).
 
 Run the full test suite locally:
